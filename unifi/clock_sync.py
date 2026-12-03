@@ -1,5 +1,10 @@
 """
 Helper program to inject absolute wall clock time into FLV stream for recordings
+
+Every tag is followed by a trailer that tells Protect when the tag happened.
+Protect uses that value as the frame's timestamp, so it must be evenly spaced
+like the media itself AND stay close to real elapsed wall-clock time. See
+TrailerClock for how both are met.
 """
 
 import argparse
@@ -33,10 +38,61 @@ def write_log(data):
     sys.stderr.buffer.write(f"{data}\n".encode())
 
 
+class TrailerClock:
+    """Media timestamps anchored to elapsed wall-clock time.
+
+    Stamping each tag with the moment it passes through this process (its
+    ARRIVAL time) is wrong: ffmpeg hands tags over in bursts, so the tags of
+    one burst all get the same time and the next burst is far ahead. Protect
+    stores those values as frame timestamps: on a real stream, 39% of audio
+    frames had a 0 ms step and others up to 438 ms where 32 ms is correct.
+    Native apps tolerate that; browser (MSE) live view sees overlapping and
+    missing audio, starves its audio buffer and seeks forever.
+
+    So the trailer carries the tag's own media time plus an offset that ties
+    it to elapsed wall-clock time:
+
+    - the offset follows the SMALLEST (arrival - media) seen, i.e. the tags
+      that were delayed least. A trailer is therefore never later than the
+      tag's real arrival, and Protect never sees a frame "from the future";
+    - when arrival runs ahead of media time the offset only creeps up, at
+      MAX_SLEW seconds per second of media. That follows camera clock drift
+      and ignores bursts;
+    - if the two clocks end up more than REANCHOR apart (stalled source,
+      timestamp discontinuity or wrap) the offset is reset, well before
+      Protect's own ~1000 ms limit at which it drops frames.
+
+    One offset serves audio and video, so their sync stays as ffmpeg made it.
+    """
+
+    MAX_SLEW = 0.001
+    REANCHOR = 0.8
+
+    def __init__(self):
+        self._offset = None
+        self._last_media = 0.0
+
+    def stamp(self, media_seconds, arrival_elapsed):
+        error = arrival_elapsed - media_seconds
+        if (
+            self._offset is None
+            or error < self._offset
+            or error - self._offset > self.REANCHOR
+        ):
+            self._offset = error
+        else:
+            advanced = max(0.0, media_seconds - self._last_media)
+            self._offset += min(error - self._offset, self.MAX_SLEW * advanced)
+        self._last_media = media_seconds
+        return max(0.0, media_seconds + self._offset)
+
+
 def write_timestamp_trailer(is_packet, ts):
     # 16-byte inter-tag trailer: one zero byte, a 3-byte clock rate
     # (90000 for video tags, 11025 for everything else), 8 padding bytes,
-    # then elapsed wall-clock in TICKS OF THAT CLOCK. The old fixed
+    # then elapsed wall-clock in TICKS OF THAT CLOCK (as produced by
+    # TrailerClock: evenly spaced media time, anchored to wall-clock).
+    # The old fixed
     # ts*100000 made Protect's ms derive audio wall-clocks running 9x
     # fast and video 1.11x fast; once the drift crossed its 1000 ms
     # threshold it dropped frames (InNetLiveFLVStream::FeedData FAILED),
@@ -74,6 +130,7 @@ def main(args):
 
     last_ts = time.time()
     start = time.time()
+    clock = TrailerClock()
     i = 0
     while True:
         # Packet structure from Wikipedia:
@@ -106,6 +163,7 @@ def main(args):
         timestamp = struct.unpack(">i", combined)[0]
 
         now = time.time()
+        trailer_ts = clock.stamp(timestamp / 1000.0, now - start)
         if not last_ts or now - last_ts >= 5:
             last_ts = now
             # Insert a custom packet every so often for time synchronization
@@ -117,7 +175,7 @@ def main(args):
             write(packet_to_inject)
 
             # Write 15 byte trailer
-            write_timestamp_trailer(False, now - start)
+            write_timestamp_trailer(False, trailer_ts)
 
             # Write mpma tag
             # {'cs': {'cur': 1500000.0,
@@ -154,7 +212,7 @@ def main(args):
             write(packet_to_inject)
 
             # Write 15 byte trailer
-            write_timestamp_trailer(False, now - start)
+            write_timestamp_trailer(False, trailer_ts)
 
             # Write rest of original packet minus previous packet size
             write(header)
@@ -168,7 +226,7 @@ def main(args):
         write(read_bytes(source, 3))
 
         # Write 15 byte trailer
-        write_timestamp_trailer(packet_type == 9, now - start)
+        write_timestamp_trailer(packet_type == 9, trailer_ts)
 
         # Write mpma tag
         i += 1

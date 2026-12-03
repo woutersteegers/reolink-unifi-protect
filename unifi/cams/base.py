@@ -354,6 +354,37 @@ class UnifiCamBase(metaclass=ABCMeta):
             args += " -an"
         return args
 
+    # Some cameras (seen on a Reolink doorbell) stamp audio RTP packets with
+    # jittery times: 64 ms AAC frames arrive stamped 3 to 200 ms apart. The
+    # AAC encoder copies that jitter into the FLV timestamps, and Protect's
+    # browser player then gets overlapping and missing audio and never
+    # starts. aresample with async rebuilds a continuous audio timeline:
+    # every output frame follows the one before it. It follows slow drift
+    # against the video with at most 100 samples per second of stretch, and
+    # it inserts or drops audio only when the error passes 1 second.
+    AUDIO_RESYNC_FILTER = "aresample=async=100:min_hard_comp=1.0"
+
+    def get_audio_resync_args(self, stream_index: str = "") -> str:
+        """Audio filter arguments for streams that re-encode audio.
+
+        Returns an empty string for copied or disabled audio (a filter is
+        an error there) and when the arguments already hold an audio filter.
+        """
+        try:
+            argv = shlex.split(self.get_extra_ffmpeg_args(stream_index))
+        except ValueError:
+            return ""
+        codec = None
+        for flag, value in zip(argv, argv[1:]):
+            if flag in ("-c:a", "-codec:a", "-acodec"):
+                codec = value
+        has_filter = any(
+            flag in ("-af", "-filter:a", "-filter_complex", "-an") for flag in argv
+        )
+        if codec in (None, "copy") or has_filter:
+            return ""
+        return f" -af {self.AUDIO_RESYNC_FILTER}"
+
     def _extra_ffmpeg_args(self, stream_index: str = "") -> str:
         if self._hw_backend() == "vaapi":
             if self._lo_h265_transcoding(stream_index):
@@ -1962,7 +1993,8 @@ class UnifiCamBase(metaclass=ABCMeta):
                 "ffmpeg -nostdin -loglevel error -y"
                 f" {self.get_base_ffmpeg_args(stream_index)} -rtsp_transport"
                 f" {self.args.rtsp_transport} -i {shlex.quote(source)}"
-                f" {self.get_extra_ffmpeg_args(stream_index)} -metadata"
+                f" {self.get_extra_ffmpeg_args(stream_index)}"
+                f"{self.get_audio_resync_args(stream_index)} -metadata"
                 f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -m"
                 " unifi.clock_sync"
                 f" {'--write-timestamps' if self._needs_flv_timestamps else ''} | nc"
