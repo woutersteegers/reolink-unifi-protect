@@ -199,7 +199,7 @@ def _push_cam(**over):
     c.smart_exclude_zones = None
     c.events = []
 
-    async def start(object_type=None, descriptors=None):
+    async def start(object_type=None, descriptors=None, *, frame_wall_ms=None):
         c.events.append(("start", object_type))
         c._motion_event_ts = 1.0
 
@@ -207,7 +207,7 @@ def _push_cam(**over):
         c.events.append(("stop",))
         c._motion_event_ts = None
 
-    async def update(descriptors):
+    async def update(descriptors, *, frame_wall_ms=None):
         c.events.append(("update", len(descriptors)))
 
     async def crop(*a, **k):
