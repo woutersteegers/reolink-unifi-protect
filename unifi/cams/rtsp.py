@@ -290,8 +290,11 @@ class RTSPCam(UnifiCamBase):
             # Keep credential-bearing shell commands out of startup logs.
             self.logger.info("Spawning stream for snapshots")
             self.snapshot_stream = subprocess.Popen(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                shell=True, start_new_session=True
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=True,
+                start_new_session=True,
             )
 
     def _reolink_snapshots(self) -> bool:
@@ -344,8 +347,9 @@ class RTSPCam(UnifiCamBase):
             self.runner = web.AppRunner(app)
             await self.runner.setup()
             site = web.TCPSite(
-                self.runner, host=getattr(self.args, "http_bind_address", None),
-                port=self.args.http_api
+                self.runner,
+                host=getattr(self.args, "http_bind_address", None),
+                port=self.args.http_api,
             )
             await site.start()
 
@@ -362,8 +366,10 @@ class RTSPCam(UnifiCamBase):
             self.sink_runner = web.AppRunner(sink)
             await self.sink_runner.setup()
             # The bundled sidecar is in this container: keep the sink off the pod network.
-            host = "127.0.0.1" if bundled_sidecar else getattr(
-                self.args, "http_bind_address", None
+            host = (
+                "127.0.0.1"
+                if bundled_sidecar
+                else getattr(self.args, "http_bind_address", None)
             )
             await web.TCPSite(
                 self.sink_runner, host=host, port=self.args.ai_sink_port
@@ -484,7 +490,9 @@ class RTSPCam(UnifiCamBase):
             return web.Response(status=400, text="expected a JSON object")
         stamp = data.get("frameWallMs")
         if stamp is not None and (type(stamp) is not int or stamp <= 0):
-            return web.Response(status=400, text="frameWallMs must be epoch milliseconds")
+            return web.Response(
+                status=400, text="frameWallMs must be epoch milliseconds"
+            )
         try:
             await self._on_ai_boxes(data.get("boxes") or [], frame_wall_ms=stamp)
         except Exception:
@@ -677,7 +685,9 @@ class RTSPCam(UnifiCamBase):
                 self.logger.info(f"AI boxes: {detail} — starting smart event")
                 self._ai_crops_made = set()
                 await self.trigger_motion_start(
-                    SmartDetectObjectType(lead), descriptors=descriptors, frame_wall_ms=frame_wall_ms
+                    SmartDetectObjectType(lead),
+                    descriptors=descriptors,
+                    frame_wall_ms=frame_wall_ms,
                 )
                 self._ai_active_lead = lead
             elif (
@@ -696,13 +706,17 @@ class RTSPCam(UnifiCamBase):
                 saved_crops = list(self._smart_snapshots)
                 await self.trigger_motion_stop()
                 await self.trigger_motion_start(
-                    SmartDetectObjectType(lead), descriptors=descriptors, frame_wall_ms=frame_wall_ms
+                    SmartDetectObjectType(lead),
+                    descriptors=descriptors,
+                    frame_wall_ms=frame_wall_ms,
                 )
                 # Carry the crops over to the retyped event.
                 self._smart_snapshots = saved_crops
                 self._ai_active_lead = lead
             else:
-                await self.trigger_motion_update(descriptors, frame_wall_ms=frame_wall_ms)
+                await self.trigger_motion_update(
+                    descriptors, frame_wall_ms=frame_wall_ms
+                )
             # One square crop per tracked object, generated from a fresh
             # camera snapshot around its current box — the source of the
             # zoomed event thumbnail Protect shows (see base.py notes).
