@@ -63,6 +63,11 @@ class TrailerClock:
       Protect's own ~1000 ms limit at which it drops frames.
 
     One offset serves audio and video, so their sync stays as ffmpeg made it.
+    The onClockSync marker takes its wall-clock from the same value, so the
+    marker and the trailers around it always describe one timeline.
+
+    `reanchored` is True after a stamp() that reset the offset by more than
+    REANCHOR: the stream-to-wall-clock mapping just jumped.
     """
 
     MAX_SLEW = 0.001
@@ -71,9 +76,13 @@ class TrailerClock:
     def __init__(self):
         self._offset = None
         self._last_media = 0.0
+        self.reanchored = False
 
     def stamp(self, media_seconds, arrival_elapsed):
         error = arrival_elapsed - media_seconds
+        self.reanchored = (
+            self._offset is not None and abs(error - self._offset) > self.REANCHOR
+        )
         if (
             self._offset is None
             or error < self._offset
@@ -85,6 +94,9 @@ class TrailerClock:
             self._offset += min(error - self._offset, self.MAX_SLEW * advanced)
         self._last_media = media_seconds
         return max(0.0, media_seconds + self._offset)
+
+
+SYNC_INTERVAL_MS = 5000
 
 
 def write_timestamp_trailer(is_packet, ts):
@@ -128,9 +140,10 @@ def main(args):
     # Tag 0 previous size
     write(read_bytes(source, 4))
 
-    last_ts = time.time()
     start = time.time()
     clock = TrailerClock()
+    # Media timestamp (ms) of the tag the last onClockSync went out with.
+    last_sync = None
     i = 0
     while True:
         # Packet structure from Wikipedia:
@@ -164,13 +177,22 @@ def main(args):
 
         now = time.time()
         trailer_ts = clock.stamp(timestamp / 1000.0, now - start)
-        if not last_ts or now - last_ts >= 5:
-            last_ts = now
+        if last_sync is None:
+            last_sync = timestamp
+        # Every SYNC_INTERVAL_MS of MEDIA time (arrival is bursty, so counting
+        # wall-clock seconds made the marker land on a different frame each
+        # time), and at once when the mapping jumps: the timestamps restart
+        # or the trailer clock re-anchors after a stall.
+        if abs(timestamp - last_sync) >= SYNC_INTERVAL_MS or clock.reanchored:
+            last_sync = timestamp
             # Insert a custom packet every so often for time synchronization
             data = FLVObject()
             data["streamClock"] = int(timestamp)
             data["streamClockBase"] = 0
-            data["wallClock"] = now * 1000
+            # The wall-clock of THIS tag on the trailer timeline, not the
+            # moment it arrived: with arrival time, a marker inside a burst
+            # disagreed with the trailers by up to the length of the burst.
+            data["wallClock"] = (start + trailer_ts) * 1000
             packet_to_inject = create_script_tag("onClockSync", data, timestamp)
             write(packet_to_inject)
 

@@ -157,7 +157,7 @@ def test_main_writes_media_spaced_trailers_for_bursts(monkeypatch):
     tags.append(flv_tag(9, 1512, b"\x17\x01" + bytes(50)))  # one video tag
     start = 1000.0
     elapsed = [2.0] * 8 + [2.256] * 8 + [2.288]
-    out = run_main(monkeypatch, tags, [start, start] + [start + e for e in elapsed])
+    out = run_main(monkeypatch, tags, [start] + [start + e for e in elapsed])
 
     trailers = read_trailers(out, tags)
     assert out[4] == 7  # custom FLV type bitmask is still written
@@ -179,6 +179,158 @@ def test_main_writes_media_spaced_trailers_for_bursts(monkeypatch):
 def test_main_still_injects_clock_sync_every_five_seconds(monkeypatch):
     tags = [flv_tag(8, 0, b"\xaf\x01"), flv_tag(8, 6000, b"\xaf\x01")]
     start = 50.0
-    out = run_main(monkeypatch, tags, [start, start, start + 0.1, start + 6.1])
+    out = run_main(monkeypatch, tags, [start, start + 0.1, start + 6.1])
     assert out.count(b"onClockSync") == 1
     assert out.count(b"onMpma") == 1
+
+
+# --- onClockSync marker ---------------------------------------------------
+
+
+def amf_number(payload, key):
+    """The AMF0 number stored under `key` in a script tag payload."""
+    pos = payload.index(key.encode()) + len(key)
+    assert payload[pos] == 0  # AMF0 number marker
+    return struct.unpack(">d", payload[pos + 1 : pos + 9])[0]
+
+
+def read_stream(output):
+    """Every tag main() wrote, injected ones included, with its trailer.
+
+    Returns dicts with `type`, `timestamp` (ms), `payload` and `seconds`
+    (the trailer converted back to elapsed seconds).
+    """
+    pos = 13
+    tags = []
+    while pos < len(output):
+        size = int.from_bytes(output[pos + 1 : pos + 4], "big")
+        timestamp = int.from_bytes(
+            output[pos + 7 : pos + 8] + output[pos + 4 : pos + 7], "big"
+        )
+        payload = output[pos + 11 : pos + 11 + size]
+        pos += 11 + size + 4
+        trailer = output[pos : pos + 16]
+        pos += 16
+        rate = int.from_bytes(trailer[1:4], "big")
+        tags.append(
+            {
+                "type": output[pos - 16 - 4 - size - 11],
+                "timestamp": timestamp,
+                "payload": payload,
+                "seconds": struct.unpack(">I", trailer[12:])[0] / rate,
+            }
+        )
+    assert pos == len(output)
+    return tags
+
+
+def markers_with_their_tag(stream):
+    """(onClockSync tag, the source tag it was injected in front of) pairs."""
+    pairs = []
+    for i, tag in enumerate(stream):
+        if tag["type"] == 18 and b"onClockSync" in tag["payload"]:
+            assert b"onMpma" in stream[i + 1]["payload"]
+            pairs.append((tag, stream[i + 2]))
+    return pairs
+
+
+def audio_tags(count, step_ms=32):
+    return [flv_tag(8, i * step_ms, b"\xaf\x01" + bytes(20)) for i in range(count)]
+
+
+START = 1_700_000_000.0
+
+
+def test_marker_wall_clock_matches_the_trailer_of_its_tag(monkeypatch):
+    # 20 s of audio delivered in batches of eight frames.
+    tags = audio_tags(625)
+    arrivals = [arrival for _, arrival in burst_arrivals(625, AUDIO_STEP, batch=8)]
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+
+    pairs = markers_with_their_tag(read_stream(out))
+    assert len(pairs) == 3
+    for marker, tag in pairs:
+        assert amf_number(marker["payload"], "streamClock") == tag["timestamp"]
+        wall = amf_number(marker["payload"], "wallClock") / 1000
+        # Same instant as the trailer Protect stores for that frame (trailers
+        # are whole ticks of an 11025 Hz clock, hence the tolerance).
+        assert wall - START == pytest.approx(tag["seconds"], abs=0.0002)
+
+
+def test_marker_mapping_does_not_move_with_bursts(monkeypatch):
+    # Batches of seven: 5 s of media never ends on a batch boundary, so each
+    # marker sits at a different position inside its burst. With arrival time
+    # as the wall-clock the mapping moved by up to a whole burst (224 ms).
+    tags = audio_tags(1250)
+    arrivals = [arrival for _, arrival in burst_arrivals(1250, AUDIO_STEP, batch=7)]
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+
+    pairs = markers_with_their_tag(read_stream(out))
+    assert len(pairs) == 7
+    offsets = [
+        amf_number(m["payload"], "wallClock") - amf_number(m["payload"], "streamClock")
+        for m, _ in pairs
+    ]
+    assert max(offsets) - min(offsets) < 1.0  # milliseconds
+
+
+def test_marker_cadence_follows_media_time_not_arrival(monkeypatch):
+    # 12 s of media arriving in 3 s of wall-clock (a backlog being flushed):
+    # the wall-clock timer would have sent no marker at all.
+    tags = audio_tags(375)
+    arrivals = [1.0 + i * 0.008 for i in range(375)]
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+
+    pairs = markers_with_their_tag(read_stream(out))
+    assert [tag["timestamp"] for _, tag in pairs] == [5024, 10048]
+
+
+def test_marker_follows_camera_clock_drift(monkeypatch):
+    # Ten minutes from a camera whose clock runs 200 ppm slow. A wall-clock
+    # fixed at stream start would be 120 ms behind by the end.
+    count = int(600 / AUDIO_STEP)
+    tags = audio_tags(count)
+    arrivals = [2.0 + i * AUDIO_STEP * 1.0002 for i in range(count)]
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+
+    pairs = markers_with_their_tag(read_stream(out))
+    assert len(pairs) == 119
+    for marker, tag in pairs:
+        arrived = START + 2.0 + tag["timestamp"] / 1000 * 1.0002
+        wall = amf_number(marker["payload"], "wallClock") / 1000
+        assert -1e-6 <= arrived - wall < 0.005  # float rounding at 1.7e9
+
+
+def test_stall_sends_a_marker_with_the_new_mapping_at_once(monkeypatch):
+    # The source stalls for 3 s after 2 s of media, then carries on.
+    tags = audio_tags(100)
+    arrivals = [1.0 + i * AUDIO_STEP + (3.0 if i >= 63 else 0.0) for i in range(100)]
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+
+    pairs = markers_with_their_tag(read_stream(out))
+    # Not due on cadence yet (3.2 s of media), sent because the clock jumped.
+    assert [tag["timestamp"] for _, tag in pairs] == [63 * 32]
+    marker, tag = pairs[0]
+    wall = amf_number(marker["payload"], "wallClock") / 1000
+    assert wall == pytest.approx(START + arrivals[63], abs=0.0002)
+    assert wall - START == pytest.approx(tag["seconds"], abs=0.0002)
+
+
+def test_short_stall_sends_no_extra_marker(monkeypatch):
+    tags = audio_tags(100)
+    arrivals = [1.0 + i * AUDIO_STEP + (0.5 if i >= 63 else 0.0) for i in range(100)]
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+    assert markers_with_their_tag(read_stream(out)) == []
+
+
+def test_timestamp_restart_sends_a_marker_at_once(monkeypatch):
+    tags = [flv_tag(8, 100_000 + i * 32, b"\xaf\x01") for i in range(10)]
+    tags += [flv_tag(8, i * 32, b"\xaf\x01") for i in range(10)]
+    arrivals = [1.0 + i * AUDIO_STEP for i in range(20)]
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+
+    pairs = markers_with_their_tag(read_stream(out))
+    assert [tag["timestamp"] for _, tag in pairs] == [0]
+    marker, _ = pairs[0]
+    wall = amf_number(marker["payload"], "wallClock") / 1000
+    assert wall == pytest.approx(START + arrivals[10], abs=0.0002)
