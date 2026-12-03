@@ -18,8 +18,13 @@ jobs:
     timeout-minutes: 10
 
     strategy:
+      # One leg failing to set up must not cancel the other.
+      fail-fast: false
       matrix:
-        python: ["3.12.4", "3.13"]
+        # 3.12 resolves to the newest 3.12.x on the runner image; the exact
+        # 3.12.4 floor (pyproject requires-python) is no longer published
+        # for ubuntu-latest.
+        python: ["3.12", "3.13"]
 
     steps:
     - uses: actions/checkout@v4
