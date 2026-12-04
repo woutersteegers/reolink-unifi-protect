@@ -211,3 +211,46 @@ async def test_close_removes_scratch_files(cam, scratch):
     assert list(Path(cam.snapshot_dir).iterdir()) == []
     assert not snap.exists()
     assert loose_files(scratch) == []
+
+
+async def test_external_box_updates_do_not_wait_for_motion_snapshot(cam, scratch, monkeypatch):
+    cam.args.external_detector = True
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_snapshot():
+        started.set()
+        await release.wait()
+        return scratch / "frame.jpg"
+
+    monkeypatch.setattr(cam, "get_snapshot", slow_snapshot)
+    descriptor = cam.build_smart_descriptor("vehicle", BOX, 0.9, 1)
+    await asyncio.wait_for(cam.trigger_motion_start(
+        SmartDetectObjectType.VEHICLE, [descriptor], frame_wall_ms=1000
+    ), timeout=0.5)
+    await asyncio.wait_for(started.wait(), timeout=0.5)
+    assert cam._motion_snapshot is None
+    await asyncio.wait_for(cam.trigger_motion_update([descriptor], frame_wall_ms=1067), timeout=0.5)
+
+    release.set()
+    await asyncio.wait_for(cam._motion_snapshot_task, timeout=0.5)
+    assert cam._motion_snapshot.read_bytes() == FAKE_JPEG
+    await cam.trigger_motion_stop()
+
+
+async def test_ending_external_event_cancels_pending_snapshot(cam, monkeypatch):
+    cam.args.external_detector = True
+    started = asyncio.Event()
+
+    async def pending_snapshot():
+        started.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(cam, "get_snapshot", pending_snapshot)
+    await cam.trigger_motion_start(SmartDetectObjectType.VEHICLE, frame_wall_ms=1000)
+    await asyncio.wait_for(started.wait(), timeout=0.5)
+    task = cam._motion_snapshot_task
+    await asyncio.wait_for(cam.trigger_motion_stop(), timeout=0.5)
+    assert task.cancelled()
+    assert cam._motion_snapshot_task is None
+    assert cam._motion_snapshot is None
