@@ -68,6 +68,7 @@ class UnifiCamBase(metaclass=ABCMeta):
         self._init_time: float = time.time()
         self._streams: dict[str, str] = {}
         self._motion_snapshot: Optional[Path] = None
+        self._motion_snapshot_task: Optional[asyncio.Task] = None
         # The one scratch file motion snapshots are written to. Reused
         # across events: one leaked ~2MB JPEG per event filled the host's
         # docker.img in a few days.
@@ -673,19 +674,34 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._motion_event_ts = time.time()
             self._motion_object_type = object_type
 
-            # Capture snapshot at beginning of motion event for thumbnail.
-            # Written next to the destination and swapped in atomically:
-            # an upload of the previous event's snapshot may still hold
-            # the old inode open.
+            if frame_wall_ms is not None and getattr(self.args, "external_detector", False):
+                # The external detector sends boxes in order and waits for each reply.
+                self._motion_snapshot = None
+                self._motion_snapshot_task = self._spawn_request(
+                    self._capture_motion_snapshot(self._motion_event_id)
+                )
+            else:
+                await self._capture_motion_snapshot(self._motion_event_id)
+
+    async def _capture_motion_snapshot(self, event_id: int) -> None:
+        try:
+            source = await self.get_snapshot()
+            if self._motion_event_id != event_id or self._motion_event_ts is None:
+                return
+            # Replace atomically so an existing upload can finish with its old inode.
             dst = self._motion_snapshot_scratch()
             part = dst.with_name(dst.name + ".part")
             try:
-                shutil.copyfile(await self.get_snapshot(), part)
+                shutil.copyfile(source, part)
                 os.replace(part, dst)
-                self.logger.debug(f"Captured motion snapshot to {dst}")
-                self._motion_snapshot = dst
-            except FileNotFoundError:
+            finally:
                 part.unlink(missing_ok=True)
+            self.logger.debug(f"Captured motion snapshot to {dst}")
+            self._motion_snapshot = dst
+        except FileNotFoundError:
+            pass
+        except OSError:
+            self.logger.exception("Failed to capture motion snapshot")
 
     # Slightly above the sidecar's report interval so each box is
     # replaced before it lingers — 5000 painted a comet trail of
@@ -791,6 +807,11 @@ class UnifiCamBase(metaclass=ABCMeta):
         await self.send(self.gen_event("EventSmartDetect", payload))
 
     async def trigger_motion_stop(self) -> None:
+        snapshot_task = getattr(self, "_motion_snapshot_task", None)
+        if snapshot_task is not None:
+            self._motion_snapshot_task = None
+            snapshot_task.cancel()
+            await asyncio.gather(snapshot_task, return_exceptions=True)
         motion_start_ts = self._motion_event_ts
         motion_object_type = self._motion_object_type
         if motion_start_ts:
@@ -1680,7 +1701,11 @@ class UnifiCamBase(metaclass=ABCMeta):
             # Per-object crop announced in smartDetectSnapshots.
             path = self._smart_snapshot_files[filename]
         elif snapshot_type in ["motionSnapshot", "smartDetectZoneSnapshot"]:
-            path = self._motion_snapshot
+            snapshot_task = getattr(self, "_motion_snapshot_task", None)
+            event_id = self._motion_event_id
+            if snapshot_task is not None and not snapshot_task.done():
+                await asyncio.wait({snapshot_task})
+            path = self._motion_snapshot if event_id == self._motion_event_id else None
         else:
             path = await self.get_snapshot()
             # The capture process this starts (or restarts) takes a moment to produce
@@ -2001,6 +2026,11 @@ class UnifiCamBase(metaclass=ABCMeta):
             hevc_filter = ""
             if self._emits_h265(stream_index):
                 hevc_filter = f"{sys.executable} -m unifi.hevc_flv | "
+            frame_clock_args = ""
+            frame_clock = getattr(self, "_frame_clock", None)
+            if stream_index == "video1" and frame_clock is not None:
+                port, session = frame_clock.new_recording()
+                frame_clock_args = f" --frame-clock {port} {session}"
             cmd = (
                 "ffmpeg -nostdin -loglevel error -y"
                 f" {self.get_base_ffmpeg_args(stream_index)} -rtsp_transport"
@@ -2008,7 +2038,7 @@ class UnifiCamBase(metaclass=ABCMeta):
                 f" {self.get_extra_ffmpeg_args(stream_index)}"
                 f"{self.get_audio_resync_args(stream_index)} -metadata"
                 f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -m"
-                " unifi.clock_sync"
+                f" unifi.clock_sync{frame_clock_args}"
                 f" {'--write-timestamps' if self._needs_flv_timestamps else ''} | nc"
                 f" {destination[0]} {destination[1]}"
             )

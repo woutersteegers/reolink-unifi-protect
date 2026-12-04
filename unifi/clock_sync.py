@@ -8,6 +8,7 @@ TrailerClock for how both are met.
 """
 
 import argparse
+import socket
 import struct
 import sys
 import time
@@ -15,6 +16,8 @@ import time
 from flvlib3.astypes import FLVObject
 from flvlib3.primitives import make_ui8, make_ui32
 from flvlib3.tags import create_script_tag
+
+from unifi.frame_clock import FrameClockPublisher
 
 
 def read_bytes(source, num_bytes):
@@ -121,6 +124,17 @@ def write_timestamp_trailer(is_packet, ts):
 
 
 def main(args):
+    frame_clock = getattr(args, "frame_clock", None)
+    if frame_clock is None:
+        stream()
+        return
+    port, session = frame_clock
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.setblocking(False)
+        stream(FrameClockPublisher(sender, int(port), bytes.fromhex(session)))
+
+
+def stream(publisher=None):
     source = sys.stdin.buffer
 
     header = read_bytes(source, 3)
@@ -193,6 +207,8 @@ def main(args):
             # moment it arrived: with arrival time, a marker inside a burst
             # disagreed with the trailers by up to the length of the burst.
             data["wallClock"] = (start + trailer_ts) * 1000
+            if publisher is not None:
+                publisher.anchor(timestamp, data["wallClock"])
             packet_to_inject = create_script_tag("onClockSync", data, timestamp)
             write(packet_to_inject)
 
@@ -236,13 +252,12 @@ def main(args):
             # Write 15 byte trailer
             write_timestamp_trailer(False, trailer_ts)
 
-            # Write rest of original packet minus previous packet size
-            write(header)
-            write(read_bytes(source, payload_size))
-        else:
-            # Write the original packet
-            write(header)
-            write(read_bytes(source, payload_size))
+        payload = read_bytes(source, payload_size)
+        if publisher is not None and packet_type == 9 and payload_size and len(payload) == payload_size:
+            # The 12-byte read includes one payload byte after the 11-byte FLV tag header.
+            publisher.publish(header[-1:] + payload[:-1], trailer_ts * 1000)
+        write(header)
+        write(payload)
 
         # Write previous packet size
         write(read_bytes(source, 3))
@@ -261,6 +276,7 @@ def parse_args():
         action="store_true",
         help="Indicates we should write timestamp in between packets",
     )
+    parser.add_argument("--frame-clock", nargs=2, metavar=("PORT", "SESSION"))
     return parser.parse_args()
 
 
