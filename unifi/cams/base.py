@@ -2001,6 +2001,11 @@ class UnifiCamBase(metaclass=ABCMeta):
             hevc_filter = ""
             if self._emits_h265(stream_index):
                 hevc_filter = f"{sys.executable} -m unifi.hevc_flv | "
+            bind_args = (
+                f" -s {shlex.quote(self.args.ip)}"
+                if getattr(self.args, "bind_source", False)
+                else ""
+            )
             cmd = (
                 "ffmpeg -nostdin -loglevel error -y"
                 f" {self.get_base_ffmpeg_args(stream_index)} -rtsp_transport"
@@ -2010,7 +2015,7 @@ class UnifiCamBase(metaclass=ABCMeta):
                 f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -m"
                 " unifi.clock_sync"
                 f" {'--write-timestamps' if self._needs_flv_timestamps else ''} | nc"
-                f" {destination[0]} {destination[1]}"
+                f"{bind_args} {destination[0]} {destination[1]}"
             )
 
             if is_dead:

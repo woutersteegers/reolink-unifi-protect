@@ -55,7 +55,12 @@ def parse_args():
         "--ip",
         "-i",
         default="192.168.1.10",
-        help="IP address of camera (only used to display in UI)",
+        help="Camera IP advertised to Protect. Also used as the source with --bind-source.",
+    )
+    parser.add_argument(
+        "--bind-source",
+        action="store_true",
+        help="Bind outgoing Protect WebSocket control and FLV video connections to --ip",
     )
     parser.add_argument(
         "--name",
