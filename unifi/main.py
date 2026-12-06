@@ -11,6 +11,10 @@ import coloredlogs
 # Python 3.12+; uiprotect is the maintained drop-in (same ProtectApiClient).
 from uiprotect import ProtectApiClient
 
+from unifi.camera_features import (
+    parse_camera_features,
+    parse_detector_capabilities_port,
+)
 from unifi.cams import (
     DahuaCam,
     FrigateCam,
@@ -41,6 +45,18 @@ def parse_args():
     parser.add_argument("--nvr-username", required=False, help="NVR username")
     parser.add_argument("--nvr-password", required=False, help="NVR password")
     parser.add_argument(
+        "--camera-features",
+        type=parse_camera_features,
+        metavar="JSON",
+        help="Override camera hardware capabilities advertised to Protect",
+    )
+    parser.add_argument(
+        "--detector-capabilities-port",
+        metavar="PORT",
+        type=parse_detector_capabilities_port,
+        help="Discover detection capabilities from a detector on loopback",
+    )
+    parser.add_argument(
         "--cert",
         "-c",
         required=True,
@@ -66,39 +82,7 @@ def parse_args():
     parser.add_argument(
         "--model",
         default="UVC G3",
-        choices=[
-            "UVC",
-            "UVC AI 360",
-            "UVC AI Bullet",
-            "UVC AI THETA",
-            "UVC AI DSLR",
-            "UVC Pro",
-            "UVC Dome",
-            "UVC Micro",
-            "UVC G3",
-            "UVC G3 Battery",
-            "UVC G3 Dome",
-            "UVC G3 Micro",
-            "UVC G3 Mini",
-            "UVC G3 Instant",
-            "UVC G3 Pro",
-            "UVC G3 Flex",
-            "UVC G4 Bullet",
-            "UVC G4 Pro",
-            "UVC G4 PTZ",
-            "UVC G4 Doorbell",
-            "UVC G4 Doorbell Pro",
-            "UVC G4 Doorbell Pro PoE",
-            "UVC G4 Dome",
-            "UVC G4 Instant",
-            "UVC G5 Bullet",
-            "UVC G5 Dome",
-            "UVC G5 Flex",
-            "UVC G5 Pro",
-            "AFi VC",
-            "Vision Pro",
-        ],
-        help="Hardware model to identify as",
+        help="Hardware model advertised in the camera hello",
     )
     parser.add_argument(
         "--fw-version",
