@@ -3,6 +3,7 @@ import asyncio
 import logging
 import signal
 import sys
+from pathlib import Path
 from shutil import which
 
 import coloredlogs
@@ -19,6 +20,7 @@ from unifi.cams import (
     ReolinkNVRCam,
     RTSPCam,
 )
+from unifi.click_adopt import wait_for_token
 from unifi.core import Core
 from unifi.version import __version__
 
@@ -47,8 +49,15 @@ def parse_args():
         default="client.pem",
         help="Client certificate path",
     )
-    parser.add_argument(
+    adoption = parser.add_mutually_exclusive_group()
+    adoption.add_argument(
         "--token", "-t", required=False, default=None, help="Adoption token"
+    )
+    adoption.add_argument(
+        "--click-to-adopt",
+        type=Path,
+        metavar="TOKEN_FILE",
+        help="Wait for Adopt in Protect and save the issued token to this private file",
     )
     parser.add_argument("--mac", "-m", default="AABBCCDDEEFF", help="MAC address")
     parser.add_argument(
@@ -179,7 +188,13 @@ async def run():
             logger.error(f"{binary} is not installed")
             sys.exit(1)
 
-    if not args.token:
+    if args.click_to_adopt is not None:
+        try:
+            args.token = await wait_for_token(args, core_logger)
+        except (OSError, ValueError) as exc:
+            core_logger.error("Could not start click-to-adopt: %s", exc)
+            sys.exit(1)
+    elif not args.token:
         args.token = await generate_token(args, logger)
 
     if not args.token:

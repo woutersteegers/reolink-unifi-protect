@@ -162,6 +162,26 @@ detection zone and enable the detection types you want.
 change any of those flags later, remove the camera in Protect, put a fresh
 adoption token in `.env`, and `docker compose up -d --force-recreate`.
 
+### Click to Adopt
+
+For a native camera profile, pass `--click-to-adopt /path/to/token` before the
+camera subcommand in place of `--token`. Supply a stable, unique `--mac`,
+a locally assigned IPv4 address in `--ip`, and the native model's
+`--sysid` and `--platform`. Keep that MAC and the same `--cert` on restart.
+The token directory must already exist and be writable by the proxy.
+
+For initial adoption, allow Protect's UDP discovery probes on port 10001
+and HTTPS on TCP port 443 at the proxy's camera address. Restrict that
+HTTPS access to the configured Protect controller. The proxy listens only
+until you click **Adopt**, stores the issued token with mode 0600, and reuses
+it on future starts. For deliberate re-adoption, remove the saved token
+after removing the camera in Protect.
+
+Choose one adoption mode per camera. Use `--token` to supply a token you
+already have, or use `--click-to-adopt` to wait for Protect and save the
+issued token. A valid saved token lets the proxy connect directly on
+subsequent starts.
+
 ## Notable flags added here
 
 The full, generated list is in [docs/FLAGS.md](docs/FLAGS.md); the main ones are below.
