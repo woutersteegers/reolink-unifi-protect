@@ -29,3 +29,9 @@ Use `--http-bind-address 127.0.0.1` with `--http-api` or
 `--ai-sink-port` when the caller runs on the same host. These endpoints
 do not authenticate callers. A bundled sidecar's detection input remains
 loopback-only.
+
+## Recording output buffering
+
+The recording pipeline runs its FLV clock helper with unbuffered Python
+output. The helper forwards rewritten tags as it produces them. FFmpeg's
+input options and the recording timestamp calculations are unchanged.
