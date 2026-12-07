@@ -14,8 +14,11 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from unifi.cams.base import SmartDetectObjectType
 from unifi.cams.rtsp import RTSPCam
@@ -211,3 +214,148 @@ async def test_close_removes_scratch_files(cam, scratch):
     assert list(Path(cam.snapshot_dir).iterdir()) == []
     assert not snap.exists()
     assert loose_files(scratch) == []
+
+
+async def test_external_box_updates_do_not_wait_for_motion_snapshot(cam, scratch):
+    cam.args.external_detector = True
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_snapshot(destination):
+        started.set()
+        await release.wait()
+        destination.write_bytes((scratch / "frame.jpg").read_bytes())
+        return True
+
+    descriptor = cam.build_smart_descriptor("vehicle", BOX, 0.9, 1)
+    await asyncio.wait_for(cam.trigger_motion_start(
+        SmartDetectObjectType.VEHICLE, [descriptor], frame_wall_ms=1000, snapshot_fetch=slow_snapshot
+    ), timeout=0.5)
+    await asyncio.wait_for(started.wait(), timeout=0.5)
+    assert cam._motion_snapshot is None
+    await asyncio.wait_for(cam.trigger_motion_update([descriptor], frame_wall_ms=1067), timeout=0.5)
+
+    release.set()
+    await asyncio.wait_for(cam._motion_snapshot_task, timeout=0.5)
+    assert cam._motion_snapshot.read_bytes() == FAKE_JPEG
+    await cam.trigger_motion_stop()
+
+
+async def test_ending_external_event_cancels_pending_snapshot(cam):
+    cam.args.external_detector = True
+    started = asyncio.Event()
+
+    async def pending_snapshot(_destination):
+        started.set()
+        await asyncio.Future()
+
+    await cam.trigger_motion_start(
+        SmartDetectObjectType.VEHICLE, frame_wall_ms=1000, snapshot_fetch=pending_snapshot
+    )
+    await asyncio.wait_for(started.wait(), timeout=0.5)
+    task = cam._motion_snapshot_task
+    await asyncio.wait_for(cam.trigger_motion_stop(), timeout=0.5)
+    assert task.cancelled()
+    assert cam._motion_snapshot_task is None
+    assert cam._motion_snapshot is None
+
+
+async def test_full_fov_request_uploads_the_matched_detector_frame(cam, monkeypatch):
+    cam.args.external_detector = True
+    matched = b"\xff\xd8matched\xff\xd9"
+
+    async def fetch_matched(destination):
+        destination.write_bytes(matched)
+        return True
+
+    async def fresh_snapshot():
+        pytest.fail("Event upload requested a fresh snapshot")
+
+    monkeypatch.setattr(cam, "get_snapshot", fresh_snapshot)
+    await cam.trigger_motion_start(
+        SmartDetectObjectType.VEHICLE, frame_wall_ms=1000, snapshot_fetch=fetch_matched
+    )
+    await cam._motion_snapshot_task
+    await cam.trigger_motion_stop()
+
+    uploaded = []
+
+    async def receive(request):
+        part = await (await request.multipart()).next()
+        uploaded.append(await part.read())
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_post("/upload", receive)
+    async with TestServer(app, host="127.0.0.1") as server:
+        reply = {
+            "payload": {"what": "motionSnapshotFullFoV", "uri": str(server.make_url("/upload"))},
+            "responseExpected": False,
+        }
+        await cam.process_snapshot_request(reply)
+        reply["payload"]["filename"] = next(iter(cam._smart_snapshot_files))
+        await cam.process_snapshot_request(reply)
+    assert uploaded == [matched, matched]
+
+async def test_stock_motion_full_fov_request_fetches_current_snapshot(cam, scratch, monkeypatch):
+    cam.args.external_detector = True
+    current = scratch / "current.jpg"
+    current.write_bytes(FAKE_JPEG)
+    fetch = AsyncMock(return_value=current)
+    monkeypatch.setattr(cam, "get_snapshot", fetch)
+    uploaded = []
+
+    async def receive(request):
+        part = await (await request.multipart()).next()
+        uploaded.append(await part.read())
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_post("/upload", receive)
+    async with TestServer(app, host="127.0.0.1") as server:
+        await cam.process_snapshot_request({
+            "payload": {"what": "motionSnapshotFullFoV", "uri": str(server.make_url("/upload"))},
+            "responseExpected": False,
+        })
+    fetch.assert_awaited_once()
+    assert uploaded == [FAKE_JPEG]
+
+
+async def test_external_crop_finishing_after_event_change_is_discarded(cam, monkeypatch):
+    encoding = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fetch(_reference, destination):
+        destination.write_bytes(FAKE_JPEG)
+        return True
+
+    async def run_ffmpeg(*args, **_kwargs):
+        class Process:
+            returncode = 0
+
+            async def wait(self):
+                encoding.set()
+                await release.wait()
+                Path(args[-1]).write_bytes(FAKE_JPEG)
+
+        return Process()
+
+    monkeypatch.setattr(cam, "_fetch_detector_frame", fetch)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", run_ffmpeg)
+
+    # Start a crop for the first event, then finish encoding after it ends.
+    await cam.trigger_motion_start(SmartDetectObjectType.VEHICLE)
+    first_event = cam._motion_event_id
+    crop = asyncio.create_task(cam._make_external_crop(7, "vehicle", BOX, 77, 1000, first_event))
+    await asyncio.wait_for(encoding.wait(), timeout=1)
+    await cam.trigger_motion_stop()
+    await cam.trigger_motion_start(SmartDetectObjectType.VEHICLE)
+    release.set()
+    await asyncio.wait_for(crop, timeout=1)
+
+    assert cam._smart_snapshots == []
+    assert not list(Path(cam.snapshot_dir).glob("detect_*"))
+
+    await cam._make_external_crop(7, "vehicle", BOX, 78, 2000, cam._motion_event_id)
+    assert [entry["clockBestWall"] for entry in cam._smart_snapshots] == [2000]
+    assert len(list(Path(cam.snapshot_dir).glob("detect_*"))) == 1

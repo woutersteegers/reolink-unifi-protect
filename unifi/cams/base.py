@@ -15,6 +15,7 @@ import tempfile
 import time
 import urllib
 from abc import ABCMeta, abstractmethod
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -24,6 +25,7 @@ import aiohttp
 import packaging
 import websockets
 
+from unifi.cams.detection_sink import DetectionSink
 from unifi.core import RetryableError
 from unifi.hw_check import check_hw
 
@@ -59,7 +61,7 @@ class SmartDetectObjectType(Enum):
     ANIMAL = "animal"
 
 
-class UnifiCamBase(metaclass=ABCMeta):
+class UnifiCamBase(DetectionSink, metaclass=ABCMeta):
     def __init__(self, args: argparse.Namespace, logger: logging.Logger) -> None:
         self.args = args
         self.logger = logger
@@ -68,6 +70,8 @@ class UnifiCamBase(metaclass=ABCMeta):
         self._init_time: float = time.time()
         self._streams: dict[str, str] = {}
         self._motion_snapshot: Optional[Path] = None
+        self._motion_snapshot_task: Optional[asyncio.Task] = None
+        self._motion_snapshot_is_external = False
         # The one scratch file motion snapshots are written to. Reused
         # across events: one leaked ~2MB JPEG per event filled the host's
         # docker.img in a few days.
@@ -107,9 +111,11 @@ class UnifiCamBase(metaclass=ABCMeta):
         atexit.register(self.close_streams)
 
         self._needs_flv_timestamps: bool = False
+        self._init_detection_sink()
 
     @classmethod
     def add_parser(cls, parser: argparse.ArgumentParser) -> None:
+        cls._add_detection_options(parser)
         parser.add_argument(
             "--ffmpeg-args",
             "-f",
@@ -237,6 +243,9 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._hw_checked = True
             await self._check_hw()
         await self.init_adoption()
+        self._start_managed_sidecar()
+        if self._detector_provider() is not None:
+            self._start_external_detector_watchers()
         if self._watchdog_task is None or self._watchdog_task.done():
             self._watchdog_task = asyncio.create_task(self._watch_streams())
         while True:
@@ -504,6 +513,7 @@ class UnifiCamBase(metaclass=ABCMeta):
             flags["flash"] = True
             flags["hasFlash"] = True
             flags["flashRange"] = 10
+        flags.update(await self._external_detector_flags())
         return flags
 
     async def _protect_login(self, session: "aiohttp.ClientSession") -> Optional[str]:
@@ -593,7 +603,11 @@ class UnifiCamBase(metaclass=ABCMeta):
         descriptors: Optional[list] = None,
         *,
         frame_wall_ms: Optional[int] = None,
+        snapshot_fetch: Optional[Callable[[Path], Awaitable[bool]]] = None,
+        from_sidecar: bool = False,
     ) -> None:
+        if self._detector_owns_events() and not from_sidecar:
+            return
         if not self._motion_event_ts:
             stamp = frame_wall_ms if object_type else None
             if stamp is None:
@@ -673,19 +687,40 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._motion_event_ts = time.time()
             self._motion_object_type = object_type
 
-            # Capture snapshot at beginning of motion event for thumbnail.
-            # Written next to the destination and swapped in atomically:
-            # an upload of the previous event's snapshot may still hold
-            # the old inode open.
-            dst = self._motion_snapshot_scratch()
-            part = dst.with_name(dst.name + ".part")
-            try:
-                shutil.copyfile(await self.get_snapshot(), part)
+            self._motion_snapshot_is_external = snapshot_fetch is not None
+            if snapshot_fetch is not None:
+                self._motion_snapshot = None
+                self._motion_snapshot_task = self._spawn_request(
+                    self._capture_detector_snapshot(self._motion_event_id, snapshot_fetch)
+                )
+            else:
+                # Capture snapshot at beginning of motion event for thumbnail.
+                # Written next to the destination and swapped in atomically:
+                # an upload of the previous event's snapshot may still hold
+                # the old inode open.
+                dst = self._motion_snapshot_scratch()
+                part = dst.with_name(dst.name + ".part")
+                try:
+                    shutil.copyfile(await self.get_snapshot(), part)
+                    os.replace(part, dst)
+                    self.logger.debug(f"Captured motion snapshot to {dst}")
+                    self._motion_snapshot = dst
+                except FileNotFoundError:
+                    part.unlink(missing_ok=True)
+
+    async def _capture_detector_snapshot(
+        self, event_id: int, snapshot_fetch: Callable[[Path], Awaitable[bool]]
+    ) -> None:
+        dst = self._motion_snapshot_scratch()
+        part = dst.with_name(dst.name + ".part")
+        try:
+            if await snapshot_fetch(part) and self._motion_event_id == event_id and self._motion_event_ts:
                 os.replace(part, dst)
-                self.logger.debug(f"Captured motion snapshot to {dst}")
                 self._motion_snapshot = dst
-            except FileNotFoundError:
-                part.unlink(missing_ok=True)
+        except OSError:
+            self.logger.exception("Failed to capture detector snapshot")
+        finally:
+            part.unlink(missing_ok=True)
 
     # Slightly above the sidecar's report interval so each box is
     # replaced before it lingers — 5000 painted a comet trail of
@@ -754,6 +789,53 @@ class UnifiCamBase(metaclass=ABCMeta):
             "tag": "",
         }
 
+    def _normalize_boxes(self, boxes, filter_box=None):
+        priority = [name.strip() for name in self.args.ai_classes.split(",") if name.strip()]
+        descriptors = []
+        for index, box in enumerate(boxes):
+            kind, coord = box.get("type"), box.get("coord")
+            if kind not in priority or not coord or len(coord) != 4:
+                continue
+            confidence = box.get("confidence") or 0.8
+            if filter_box is None:
+                confidence, zones = float(confidence), box.get("zones")
+            else:
+                attributes = filter_box(kind, coord, confidence)
+                if attributes is None:
+                    continue
+                confidence, zones = attributes
+            descriptors.append(self.build_smart_descriptor(
+                kind, coord, confidence, box.get("track_id", 9000 + index), zones=zones,
+            ))
+        return priority, descriptors
+
+    async def _apply_box_descriptors(
+        self, descriptors, priority, *, frame_wall_ms, snapshot_fetch=None,
+        allow_upgrade=True, log_detail=None,
+    ):
+        kinds = {descriptor["objectType"] for descriptor in descriptors}
+        lead = next(kind for kind in priority if kind in kinds)
+        crops = None
+        if self._motion_event_ts:
+            previous = self._box_event_lead
+            if not (allow_upgrade and previous in priority and priority.index(lead) < priority.index(previous)):
+                await self.trigger_motion_update(descriptors, frame_wall_ms=frame_wall_ms)
+                return
+            if log_detail is not None:
+                self.logger.info(f"AI class upgrade {previous} -> {lead} ({log_detail}) — retyping event")
+            crops = list(self._smart_snapshots)
+            await self.trigger_motion_stop(from_sidecar=True)
+        elif log_detail is not None:
+            self.logger.info(f"AI boxes: {log_detail} — starting smart event")
+
+        await self.trigger_motion_start(
+            SmartDetectObjectType(lead), descriptors=descriptors, frame_wall_ms=frame_wall_ms,
+            snapshot_fetch=snapshot_fetch, from_sidecar=True,
+        )
+        if crops is not None:
+            self._smart_snapshots = crops
+        self._box_event_lead = lead
+
     async def trigger_motion_update(
         self, descriptors: list, *, frame_wall_ms: Optional[int] = None
     ) -> None:
@@ -790,7 +872,14 @@ class UnifiCamBase(metaclass=ABCMeta):
         }
         await self.send(self.gen_event("EventSmartDetect", payload))
 
-    async def trigger_motion_stop(self) -> None:
+    async def trigger_motion_stop(self, *, from_sidecar: bool = False) -> None:
+        if self._detector_owns_events() and not from_sidecar:
+            return
+        snapshot_task = getattr(self, "_motion_snapshot_task", None)
+        if snapshot_task is not None:
+            self._motion_snapshot_task = None
+            snapshot_task.cancel()
+            await asyncio.gather(snapshot_task, return_exceptions=True)
         motion_start_ts = self._motion_event_ts
         motion_object_type = self._motion_object_type
         if motion_start_ts:
@@ -897,6 +986,85 @@ class UnifiCamBase(metaclass=ABCMeta):
             "smartDetectSnapshotFullFoVHeight": height,
             "smartDetectSnapshotFullFoVWidth": width,
         }
+
+    @staticmethod
+    def _schedule_box_crops(descriptors, scheduled, schedule, make_crop, *crop_args):
+        for descriptor in descriptors:
+            tracker = descriptor["trackerID"]
+            if tracker not in scheduled:
+                scheduled.add(tracker)
+                schedule(make_crop(tracker, descriptor["objectType"], descriptor["coord"], *crop_args))
+
+    async def _save_object_crop(
+        self, src: Path, tracker_id: int, kind: str, coord: list, ts_ms: int,
+        *, event_id: Optional[int] = None,
+    ) -> None:
+        """Render an object crop and register it for Protect to fetch."""
+        # Size the crop from the frame actually being cropped: the snapshot
+        # can be the small sub-stream image, not the main stream's size.
+        size = jpeg_size(src)
+        if size:
+            fw, fh = size
+        else:
+            fw = int(getattr(self.args, "hi_width", 0) or 1920)
+            fh = int(getattr(self.args, "hi_height", 0) or 1080)
+        x, y, w, h = (float(c) for c in coord)
+        box_w, box_h = w * fw / 1000, h * fh / 1000
+        cx, cy = (x + w / 2) * fw / 1000, (y + h / 2) * fh / 1000
+        side = int(min(fw, fh, max(320, min(fh, max(box_w, box_h) * 2.2))))
+        left = int(min(max(cx - side / 2, 0), fw - side))
+        top = int(min(max(cy - side / 2, 0), fh - side))
+
+        fname = f"detect_{tracker_id}.jpg" if event_id is None else f"detect_{event_id}_{tracker_id}.jpg"
+        destination = Path(self.snapshot_dir, fname)
+        out = destination if event_id is None else src.with_name(fname)
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vf",
+            f"crop={side}:{side}:{left}:{top}",
+            str(out),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=15)
+        if proc.returncode != 0 or not out.exists():
+            self.logger.warning(f"Object crop failed for tracker {tracker_id}")
+            return
+        if event_id is not None:
+            if self._motion_event_id != event_id or not self._motion_event_ts:
+                return
+            out.replace(destination)
+        self._smart_snapshot_files[fname] = destination
+        self.prune_stale_crops()
+        if not self._motion_event_ts:
+            # Event already ended; the stop payload went out without
+            # this crop and appending now would pollute the next one.
+            return
+        self._smart_snapshots.append(
+            {
+                "trackerID": int(tracker_id),
+                "clockBestMonotonic": int(self.get_uptime()),
+                "clockBestWall": ts_ms,
+                "confidenceLevel": 90,
+                "coord": [int(c) for c in coord],
+                "framingRect": [int(c) for c in coord],
+                "reVerifyEligible": False,
+                "smartDetectSnapshot": fname,
+                "smartDetectSnapshotHeight": side,
+                "smartDetectSnapshotType": kind,
+                "smartDetectSnapshotName": fname,
+                "smartDetectSnapshotWidth": side,
+            }
+        )
+        self.logger.info(
+            f"Object crop ready: {kind}#{tracker_id}"
+            f" {side}x{side}@{left},{top} -> {fname}"
+        )
 
     def prune_stale_crops(self) -> None:
         cutoff = time.time() - self.CROP_RETENTION_SEC
@@ -1579,6 +1747,8 @@ class UnifiCamBase(metaclass=ABCMeta):
         # enabled classes live in an objectTypes list; honor them so the
         # Protect toggles actually control which events we forward.
         payload = msg.get("payload") or {}
+        if self._detector_provider() is not None:
+            self._detector_settings[msg["functionName"]] = payload
         types: Optional[set] = None
         containers = [payload, payload.get("smartDetectSettings") or {}]
         # Classes may sit per smart-detect zone; the event types are the
@@ -1676,11 +1846,18 @@ class UnifiCamBase(metaclass=ABCMeta):
     ) -> Optional[AVClientResponse]:
         snapshot_type = msg["payload"]["what"]
         filename = msg["payload"].get("filename")
+        snapshot_task = getattr(self, "_motion_snapshot_task", None)
         if filename and filename in self._smart_snapshot_files:
-            # Per-object crop announced in smartDetectSnapshots.
+            # Event image or object crop announced with this filename.
             path = self._smart_snapshot_files[filename]
-        elif snapshot_type in ["motionSnapshot", "smartDetectZoneSnapshot"]:
-            path = self._motion_snapshot
+        elif snapshot_type in {"motionSnapshot", "smartDetectZoneSnapshot"} or (
+            snapshot_type == "motionSnapshotFullFoV"
+            and getattr(self, "_motion_snapshot_is_external", False)
+        ):
+            event_id = self._motion_event_id
+            if snapshot_task is not None and not snapshot_task.done():
+                await asyncio.wait({snapshot_task})
+            path = self._motion_snapshot if event_id == self._motion_event_id else None
         else:
             path = await self.get_snapshot()
             # The capture process this starts (or restarts) takes a moment to produce
@@ -1985,6 +2162,40 @@ class UnifiCamBase(metaclass=ABCMeta):
                 prefix = f"-hwaccel qsv -qsv_device {device} "
         return prefix + " ".join(base_args)
 
+    async def video_command(self, stream_index, stream_name):
+        clock = getattr(self, "_recording_clock", None)
+        source = await self.get_stream_source(stream_index)
+        output_args = self.get_extra_ffmpeg_args(stream_index)
+        ffmpeg = (
+            f"ffmpeg -nostdin -loglevel error -y"
+            f" {self.get_base_ffmpeg_args(stream_index)} -rtsp_transport"
+            f" {self.args.rtsp_transport} -i {shlex.quote(source)}"
+            f" {output_args} {self.get_audio_resync_args(stream_index)}"
+            f" -metadata streamName={stream_name}"
+        )
+        clock_sync = f"{sys.executable} -u -m unifi.clock_sync"
+        if self._needs_flv_timestamps:
+            clock_sync += " --write-timestamps"
+        hevc = self._emits_h265(stream_index)
+        if stream_index == "video1" and clock:
+            # Exact matching uses the unmodified video PTS.
+            options = shlex.split(output_args)
+            video_codec = next((
+                value for flag, value in reversed(list(zip(options, options[1:])))
+                if flag in ("-c", "-codec", "-c:v", "-codec:v")
+            ), None)
+            enabled = video_codec == "copy" and urllib.parse.urlsplit(source).scheme in ("rtsp", "rtsps")
+            port, session = clock.begin(timing_supported=enabled)
+            if enabled:
+                codec = "hevc" if hevc else "h264"
+                return (
+                    f"{clock_sync} --detector-video-port {port} --detector-video-session {session}"
+                    f" --video-codec {codec} --ffmpeg-command {shlex.quote(ffmpeg)}"
+                )
+        # Convert Enhanced-RTMP HEVC tags to Protect's codec-id-8 framing.
+        hevc_filter = f"{sys.executable} -m unifi.hevc_flv | " if hevc else ""
+        return f"{ffmpeg} -f flv - | {hevc_filter}{clock_sync}"
+
     async def start_video_stream(
         self, stream_index: str, stream_name: str, destination: tuple[str, int]
     ):
@@ -1994,24 +2205,8 @@ class UnifiCamBase(metaclass=ABCMeta):
         if not has_spawned or is_dead:
             if is_dead:
                 self.stop_video_stream(stream_index)
-            source = await self.get_stream_source(stream_index)
-            # ffmpeg muxes HEVC into FLV as Enhanced-RTMP hvc1 extended
-            # tags, which Protect ingests but cannot decode; hevc_flv
-            # rewrites them into UniFi's codec-id-8 framing (see module).
-            hevc_filter = ""
-            if self._emits_h265(stream_index):
-                hevc_filter = f"{sys.executable} -m unifi.hevc_flv | "
-            cmd = (
-                "ffmpeg -nostdin -loglevel error -y"
-                f" {self.get_base_ffmpeg_args(stream_index)} -rtsp_transport"
-                f" {self.args.rtsp_transport} -i {shlex.quote(source)}"
-                f" {self.get_extra_ffmpeg_args(stream_index)}"
-                f"{self.get_audio_resync_args(stream_index)} -metadata"
-                f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -m"
-                " unifi.clock_sync"
-                f" {'--write-timestamps' if self._needs_flv_timestamps else ''} | nc"
-                f" {destination[0]} {destination[1]}"
-            )
+            pipeline = await self.video_command(stream_index, stream_name)
+            cmd = f"{pipeline} | nc {destination[0]} {destination[1]}"
 
             if is_dead:
                 self.logger.warn(f"Previous ffmpeg process for {stream_index} died.")
@@ -2037,6 +2232,8 @@ class UnifiCamBase(metaclass=ABCMeta):
             )
 
     def stop_video_stream(self, stream_index: str):
+        if stream_index == "video1" and (clock := getattr(self, "_recording_clock", None)):
+            clock.reset()
         handle = self._ffmpeg_handles.pop(stream_index, None)
         self._stream_meta.pop(stream_index, None)
         if handle is None:
@@ -2056,6 +2253,9 @@ class UnifiCamBase(metaclass=ABCMeta):
 
     async def close(self):
         self.logger.info("Cleaning up instance")
+        await self._stop_managed_sidecar()
+        if self._detector_provider() is not None:
+            await self._stop_external_detector_watchers()
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
             self._watchdog_task = None

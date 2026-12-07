@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import logging
-import os
 import shlex
 import subprocess
 import tempfile
@@ -17,6 +16,7 @@ from unifi.cams.base import SmartDetectObjectType, UnifiCamBase, jpeg_size
 from unifi.reolink_isp import ReolinkIsp
 from unifi.reolink_light import ReolinkLight
 from unifi.reolink_ptz import ReolinkPtz
+from unifi.reolink_sidecar import add_reolink_sidecar_options, reolink_sidecar_command
 
 
 class RTSPCam(UnifiCamBase):
@@ -38,12 +38,10 @@ class RTSPCam(UnifiCamBase):
         self.snapshot_dir = tempfile.mkdtemp()
         self.snapshot_stream = None
         self.runner = None
-        self.sink_runner = None
         self._sink_last_ts = 0.0
         self._sink_last_boxes_ts = 0.0
         self._ai_tracks: list = []
         self._ai_track_seq = 0
-        self._ai_active_lead = None
         self._ai_class_state: dict = {}
         self._ai_active = None
         self._ai_last_event_ts = 0.0
@@ -202,42 +200,7 @@ class RTSPCam(UnifiCamBase):
             type=float,
             help="Seconds between GetEvents visitor polls",
         )
-        # Receives real detection BOXES from the nodelink-js sidecar
-        # (deploy/ai-sidecar), which decodes the camera's own AI
-        # rectangles off the Baichuan protocol. When box reports are
-        # fresh, the coarse GetAiState poller stands down.
-        parser.add_argument(
-            "--ai-sink-port",
-            default=0,
-            type=int,
-            help="Port to receive AI box reports from a standalone sidecar"
-            " (defaults to loopback 8099 with --ai-sidecar)",
-        )
-        parser.add_argument(
-            "--ai-sidecar",
-            action="store_true",
-            help="Run the bundled Baichuan box sidecar (Node, in the image) so events"
-            " carry the camera's real moving detection boxes and per-object crops."
-            " Needs --reolink-ai-host; the standby replica never starts it",
-        )
-        parser.add_argument(
-            "--ai-sidecar-profile",
-            default="main",
-            choices=["main", "sub"],
-            help="Baichuan stream the boxes are read from. Doorbells carry them on"
-            " the main stream only",
-        )
-        parser.add_argument(
-            "--ai-sidecar-always-on",
-            action="store_true",
-            help="Keep the sidecar's stream open continuously (about 4.5 Mbit/s for"
-            " a doorbell's main stream) instead of only during detections",
-        )
-        parser.add_argument(
-            "--ai-sidecar-path",
-            default="/opt/ai-sidecar/index.mjs",
-            help="Where the sidecar script lives in the image",
-        )
+        add_reolink_sidecar_options(parser)
         parser.add_argument(
             "--ai-min-confidence",
             default=0.75,
@@ -265,11 +228,6 @@ class RTSPCam(UnifiCamBase):
             type=int,
             help="Consecutive box reports (~0.4s apart) that must show the"
             " movement before a track counts as moving; 1 = no smoothing",
-        )
-        parser.add_argument(
-            "--ai-classes",
-            default="person,vehicle,animal",
-            help="Detection classes to forward, in priority order",
         )
         parser.add_argument(
             "--ai-confidence-overrides",
@@ -353,29 +311,9 @@ class RTSPCam(UnifiCamBase):
             )
             await site.start()
 
-        bundled_sidecar = bool(
-            getattr(self.args, "ai_sidecar", False) and self.args.reolink_ai_host
-        )
-        if bundled_sidecar and not self.args.ai_sink_port:
-            self.args.ai_sink_port = self.SIDECAR_SINK_PORT
-        if self.args.ai_sink_port:
-            self.logger.info(f"AI box sink listening on {self.args.ai_sink_port}")
-            sink = web.Application()
-            sink.add_routes([web.post("/detections", self._handle_detections)])
-            sink.add_routes([web.get("/state", self._handle_sidecar_state)])
-            self.sink_runner = web.AppRunner(sink)
-            await self.sink_runner.setup()
-            # The bundled sidecar is in this container: keep the sink off the pod network.
-            host = (
-                "127.0.0.1"
-                if bundled_sidecar
-                else getattr(self.args, "http_bind_address", None)
-            )
-            await web.TCPSite(
-                self.sink_runner, host=host, port=self.args.ai_sink_port
-            ).start()
-        if bundled_sidecar:
-            self._sidecar_task = asyncio.create_task(self._supervise_sidecar())
+        if self.args.ai_sink_port and self._detector_provider() is None:
+            host = getattr(self.args, "http_bind_address", None)
+            await self._start_ai_sink(host, [web.get("/state", self._handle_sidecar_state)])
 
         if self.args.reolink_ai_host and self.args.reolink_visitor_poll:
             self._visitor_task = asyncio.create_task(self._poll_reolink_visitor())
@@ -391,84 +329,10 @@ class RTSPCam(UnifiCamBase):
         elif getattr(self, "_visitor_task", None):
             await self._visitor_task
 
-    # Loopback port the bundled sidecar reports to when --ai-sink-port is not given.
-    SIDECAR_SINK_PORT = 8099
-
-    def _enrich_only(self) -> bool:
-        """On-demand sidecar: the push channel starts/stops events, boxes only enrich them.
-
-        The sidecar's stream is open only while a detection is in progress, so it must
-        never start an event (it is not running yet) or end one (its first reports are
-        empty while the stream warms up), and it must not suppress the push channel.
-        """
-        return bool(
-            getattr(self.args, "ai_sidecar", False)
-            and not getattr(self.args, "ai_sidecar_always_on", False)
-        )
-
-    async def _handle_sidecar_state(self, request) -> web.Response:
-        # The sidecar opens its (expensive) camera stream only while this is true.
-        active = (
-            getattr(self, "_ai_active", None) is not None
-            or getattr(self, "_motion_event_ts", None) is not None
-        )
-        return web.json_response({"active": active})
-
-    def _sidecar_env(self) -> dict:
-        env = dict(os.environ)
-        env.update(
-            {
-                "CAM_IP": str(self.args.reolink_ai_host),
-                "CAM_USER": str(self.args.reolink_ai_user),
-                "CAM_PASS": str(self.args.reolink_ai_password),
-                "SINK_URL": f"http://127.0.0.1:{self.args.ai_sink_port}/detections",
-                "PROFILE": self.args.ai_sidecar_profile,
-            }
-        )
-        if not self.args.ai_sidecar_always_on:
-            env["STATE_URL"] = f"http://127.0.0.1:{self.args.ai_sink_port}/state"
-        return env
-
-    def _log_sidecar_line(self, line: str) -> None:
-        if (
-            line.startswith(
-                ("baichuan login", "stream on", "stream off", "sink post failed")
-            )
-            or "session ended" in line
-        ):
-            self.logger.info(f"AI sidecar: {line}")
-        else:
-            self.logger.debug(f"AI sidecar: {line}")
-
-    async def _supervise_sidecar(self) -> None:
-        # Never takes the proxy down: if node is missing or the sidecar keeps dying, events
-        # simply keep coming from the push channel.
-        delay = 5.0
-        while True:
-            started = time.monotonic()
-            proc = None
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    "node",
-                    self.args.ai_sidecar_path,
-                    env=self._sidecar_env(),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                self.logger.info(f"AI sidecar started (pid {proc.pid})")
-                async for raw in proc.stdout:
-                    self._log_sidecar_line(raw.decode(errors="replace").rstrip())
-                self.logger.warning(f"AI sidecar exited (rc={await proc.wait()})")
-            except asyncio.CancelledError:
-                if proc is not None and proc.returncode is None:
-                    proc.terminate()
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self.logger.warning(f"AI sidecar could not run: {exc}")
-            if time.monotonic() - started > 60:
-                delay = 5.0
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 60.0)
+    def _bundled_sidecar(self):
+        if self.args.reolink_ai_host:
+            return reolink_sidecar_command(self.args, self._enrich_only())
+        return None
 
     def _drop_placeholder_crop(self) -> None:
         """Real boxes supersede the centred placeholder crop the push start made."""
@@ -481,20 +345,13 @@ class RTSPCam(UnifiCamBase):
         if path is not None:
             path.unlink(missing_ok=True)
 
-    async def _handle_detections(self, request) -> web.Response:
-        try:
-            data = await request.json()
-        except Exception:
-            return web.Response(status=400, text="bad json")
-        if not isinstance(data, dict):
-            return web.Response(status=400, text="expected a JSON object")
-        stamp = data.get("frameWallMs")
+    async def _handle_stock_boxes(self, boxes, stamp) -> web.Response:
         if stamp is not None and (type(stamp) is not int or stamp <= 0):
             return web.Response(
                 status=400, text="frameWallMs must be epoch milliseconds"
             )
         try:
-            await self._on_ai_boxes(data.get("boxes") or [], frame_wall_ms=stamp)
+            await self._on_ai_boxes(boxes, frame_wall_ms=stamp)
         except Exception:
             self.logger.exception("Failed to process AI box report")
         return web.Response(text="ok")
@@ -616,6 +473,18 @@ class RTSPCam(UnifiCamBase):
             self._conf_overrides = overrides
         return overrides.get(kind, self.args.ai_min_confidence)
 
+    def _stock_box_attributes(self, kind, coord, confidence):
+        if self.smart_detect_enabled is not None and kind not in self.smart_detect_enabled:
+            return None
+        confidence = float(confidence)
+        if confidence < self._min_confidence(kind):
+            return None
+        # Use the box center to apply Protect's detection and exclusion zones.
+        zones = self.smart_zones_containing(kind, coord[0] + coord[2] / 2, coord[1] + coord[3] / 2)
+        if zones is not None and not zones:
+            return None
+        return confidence, zones
+
     async def _on_ai_boxes(
         self, boxes: list, *, frame_wall_ms: Optional[int] = None
     ) -> None:
@@ -632,105 +501,26 @@ class RTSPCam(UnifiCamBase):
                 for b in boxes
             )
             self.logger.info(f"AI raw: {raw}")
-        boxes = self._filter_stationary(boxes)
-        priority = [c.strip() for c in self.args.ai_classes.split(",") if c.strip()]
-
-        # Box classes come straight off the wire now (type2 = class on
-        # this firmware, per-object, same source the app labels from) —
-        # no relabeling needed.
-        descriptors = []
-        for i, box in enumerate(boxes):
-            kind = box.get("type")
-            coord = box.get("coord")
-            if kind not in priority or not coord or len(coord) != 4:
-                continue
-            # Classes the user disabled in Protect's camera settings
-            # (ChangeSmartMotionSettings) are dropped here — the camera
-            # keeps classifying them on the wire regardless of any
-            # Reolink-app toggle.
-            if (
-                self.smart_detect_enabled is not None
-                and kind not in self.smart_detect_enabled
-            ):
-                continue
-            confidence = float(box.get("confidence") or 0.8)
-            if confidence < self._min_confidence(kind):
-                continue
-            # Honor the zones drawn in Protect: a detection whose box
-            # center sits outside every smart-detect zone (or inside an
-            # exclude zone) never becomes an event.
-            zone_ids = self.smart_zones_containing(
-                kind, coord[0] + coord[2] / 2, coord[1] + coord[3] / 2
-            )
-            if zone_ids is not None and not zone_ids:
-                continue
-            descriptors.append(
-                self.build_smart_descriptor(
-                    kind,
-                    coord,
-                    confidence,
-                    box.get("track_id", 9000 + i),
-                    zones=zone_ids,
-                )
-            )
+        priority, descriptors = self._normalize_boxes(self._filter_stationary(boxes), self._stock_box_attributes)
         if descriptors:
             self._sink_last_boxes_ts = time.time()
             self._drop_placeholder_crop()
-            present = {d["objectType"] for d in descriptors}
-            lead = next(t for t in priority if t in present)
             detail = ", ".join(
                 f"{d['objectType']}@{d['confidenceLevel']}%" for d in descriptors
             )
             if not self._motion_event_ts:
-                self.logger.info(f"AI boxes: {detail} — starting smart event")
                 self._ai_crops_made = set()
-                await self.trigger_motion_start(
-                    SmartDetectObjectType(lead),
-                    descriptors=descriptors,
-                    frame_wall_ms=frame_wall_ms,
-                )
-                self._ai_active_lead = lead
-            elif (
-                not self._enrich_only()
-                and self._ai_active_lead
-                and lead in priority
-                and priority.index(lead) < priority.index(self._ai_active_lead)
-            ):
-                # A higher-priority class appeared (e.g. the camera first
-                # misread a person as an animal, then recognized them):
-                # retype by restarting the event under the better class.
-                self.logger.info(
-                    f"AI class upgrade {self._ai_active_lead} -> {lead}"
-                    f" ({detail}) — retyping event"
-                )
-                saved_crops = list(self._smart_snapshots)
-                await self.trigger_motion_stop()
-                await self.trigger_motion_start(
-                    SmartDetectObjectType(lead),
-                    descriptors=descriptors,
-                    frame_wall_ms=frame_wall_ms,
-                )
-                # Carry the crops over to the retyped event.
-                self._smart_snapshots = saved_crops
-                self._ai_active_lead = lead
-            else:
-                await self.trigger_motion_update(
-                    descriptors, frame_wall_ms=frame_wall_ms
-                )
+            await self._apply_box_descriptors(
+                descriptors, priority, frame_wall_ms=frame_wall_ms,
+                allow_upgrade=not self._enrich_only(), log_detail=detail,
+            )
             # One square crop per tracked object, generated from a fresh
             # camera snapshot around its current box — the source of the
             # zoomed event thumbnail Protect shows (see base.py notes).
             made = getattr(self, "_ai_crops_made", None)
             if made is None:
                 made = self._ai_crops_made = set()
-            for d in descriptors:
-                if d["trackerID"] not in made:
-                    made.add(d["trackerID"])
-                    asyncio.create_task(
-                        self._make_object_crop(
-                            d["trackerID"], d["objectType"], d["coord"]
-                        )
-                    )
+            self._schedule_box_crops(descriptors, made, asyncio.create_task, self._make_object_crop)
         elif (
             self._motion_event_ts
             and not self._enrich_only()
@@ -738,8 +528,8 @@ class RTSPCam(UnifiCamBase):
             > self.AI_CLEAR_AFTER_SEC
         ):
             self.logger.info("AI boxes clear — ending smart event")
-            await self.trigger_motion_stop()
-            self._ai_active_lead = None
+            await self.trigger_motion_stop(from_sidecar=True)
+            self._box_event_lead = None
 
     async def _make_object_crop(self, tracker_id: int, kind: str, coord: list) -> None:
         """Square crop around one detection, from a fresh camera snapshot.
@@ -762,66 +552,7 @@ class RTSPCam(UnifiCamBase):
                 src = snap
             ts_ms = int(round(time.time() * 1000))
 
-            # Size the crop from the frame actually being cropped: the snapshot
-            # can be the small sub-stream image, not the main stream's size.
-            size = jpeg_size(src)
-            if size:
-                fw, fh = size
-            else:
-                fw = int(getattr(self.args, "hi_width", 0) or 1920)
-                fh = int(getattr(self.args, "hi_height", 0) or 1080)
-            x, y, w, h = (float(c) for c in coord)
-            box_w, box_h = w * fw / 1000, h * fh / 1000
-            cx, cy = (x + w / 2) * fw / 1000, (y + h / 2) * fh / 1000
-            side = int(min(fw, fh, max(320, min(fh, max(box_w, box_h) * 2.2))))
-            left = int(min(max(cx - side / 2, 0), fw - side))
-            top = int(min(max(cy - side / 2, 0), fh - side))
-
-            fname = f"detect_{tracker_id}.jpg"
-            out = Path(self.snapshot_dir, fname)
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg",
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                str(src),
-                "-vf",
-                f"crop={side}:{side}:{left}:{top}",
-                str(out),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(proc.wait(), timeout=15)
-            if proc.returncode != 0 or not out.exists():
-                self.logger.warning(f"Object crop failed for tracker {tracker_id}")
-                return
-            self._smart_snapshot_files[fname] = out
-            self.prune_stale_crops()
-            if not self._motion_event_ts:
-                # Event already ended; the stop payload went out without
-                # this crop and appending now would pollute the next one.
-                return
-            self._smart_snapshots.append(
-                {
-                    "trackerID": int(tracker_id),
-                    "clockBestMonotonic": int(self.get_uptime()),
-                    "clockBestWall": ts_ms,
-                    "confidenceLevel": 90,
-                    "coord": [int(c) for c in coord],
-                    "framingRect": [int(c) for c in coord],
-                    "reVerifyEligible": False,
-                    "smartDetectSnapshot": fname,
-                    "smartDetectSnapshotHeight": side,
-                    "smartDetectSnapshotType": kind,
-                    "smartDetectSnapshotName": fname,
-                    "smartDetectSnapshotWidth": side,
-                }
-            )
-            self.logger.info(
-                f"Object crop ready: {kind}#{tracker_id}"
-                f" {side}x{side}@{left},{top} -> {fname}"
-            )
+            await self._save_object_crop(src, tracker_id, kind, coord, ts_ms)
         except Exception:
             self.logger.exception("Failed to build object crop")
         finally:
@@ -1100,6 +831,8 @@ class RTSPCam(UnifiCamBase):
         now = time.time()
         self._ai_last_event_ts = now
         desired = None
+        if self._detector_owns_events():
+            return
         if not force_clear:
             for key, object_type in classes:
                 if (
@@ -1178,6 +911,8 @@ class RTSPCam(UnifiCamBase):
                 await asyncio.sleep(self.args.reolink_visitor_interval)
 
     async def _poll_reolink_ai(self) -> None:
+        if self._detector_owns_events():
+            return
         url = self._reolink_api_url("GetAiState")
         self.logger.info(
             f"Polling Reolink AI state on {self.args.reolink_ai_host}"
@@ -1220,7 +955,7 @@ class RTSPCam(UnifiCamBase):
                                 desired = object_type
                     # While the box sidecar is alive it drives the events;
                     # the poller then only maintains the class states.
-                    if time.time() - self._sink_last_ts < 10:
+                    if time.time() - self._sink_last_ts < 10 and not self._enrich_only():
                         active = None
                     elif desired and active is None:
                         self.logger.info(f"Reolink AI: {desired.value} detected")
@@ -1248,11 +983,8 @@ class RTSPCam(UnifiCamBase):
         await super().close()
         if self.runner:
             await self.runner.cleanup()
-        if self.sink_runner:
-            await self.sink_runner.cleanup()
-        sidecar = getattr(self, "_sidecar_task", None)
-        if sidecar is not None:
-            sidecar.cancel()  # the supervisor terminates the node process
+        if self._detector_provider() is None:
+            await self._close_ai_sink()
         ptz = getattr(self, "_ptz", None)
         if ptz is not None:
             await ptz.close()  # reopened lazily if this instance is reused

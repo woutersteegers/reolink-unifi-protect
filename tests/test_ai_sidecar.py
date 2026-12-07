@@ -5,8 +5,11 @@ import asyncio
 import json
 import logging
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import unused_port
 
 from unifi.cams.rtsp import RTSPCam
 
@@ -20,6 +23,7 @@ def make_cam(**over):
         ai_sink_port=8099,
         ai_sidecar=True,
         ai_sidecar_profile="main",
+        ai_sidecar_path="/opt/ai-sidecar/index.mjs",
         ai_sidecar_always_on=False,
     )
     args.update(over)
@@ -48,7 +52,7 @@ def test_state_is_idle_until_a_detection_is_in_progress():
 
 
 def test_on_demand_env_points_the_sidecar_at_loopback_and_the_main_stream():
-    env = make_cam()._sidecar_env()
+    env = make_cam()._bundled_sidecar()[1]
     assert env["CAM_IP"] == "cam" and env["CAM_USER"] == "u" and env["CAM_PASS"] == "p"
     assert env["PROFILE"] == "main"
     assert env["SINK_URL"] == "http://127.0.0.1:8099/detections"
@@ -56,7 +60,7 @@ def test_on_demand_env_points_the_sidecar_at_loopback_and_the_main_stream():
 
 
 def test_always_on_has_no_state_url_so_the_stream_stays_open():
-    env = make_cam(ai_sidecar_always_on=True)._sidecar_env()
+    env = make_cam(ai_sidecar_always_on=True)._bundled_sidecar()[1]
     assert "STATE_URL" not in env
 
 
@@ -149,7 +153,7 @@ def test_cancelling_the_supervisor_terminates_the_node_process(monkeypatch):
     c = make_cam(ai_sidecar_path="/opt/ai-sidecar/index.mjs")
 
     async def scenario():
-        task = asyncio.create_task(c._supervise_sidecar())
+        task = asyncio.create_task(c._supervise_sidecar(*c._bundled_sidecar()))
         await asyncio.sleep(0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -172,7 +176,7 @@ def test_a_missing_node_binary_never_raises_out_of_the_supervisor(monkeypatch):
 
     async def scenario():
         with pytest.raises(asyncio.CancelledError):
-            await c._supervise_sidecar()
+            await c._supervise_sidecar(*c._bundled_sidecar())
 
     asyncio.run(scenario())
 
@@ -189,7 +193,7 @@ def _push_cam(**over):
     c._ai_last_event_ts = 0.0
     c._sink_last_ts = 0.0
     c._sink_last_boxes_ts = 0.0
-    c._ai_active_lead = None
+    c._box_event_lead = None
     c._ai_tracks = []
     c._ai_track_seq = 0
     c.args.ai_movement_box_ratio = 0.25
@@ -199,11 +203,11 @@ def _push_cam(**over):
     c.smart_exclude_zones = None
     c.events = []
 
-    async def start(object_type=None, descriptors=None, *, frame_wall_ms=None):
+    async def start(object_type=None, descriptors=None, *, frame_wall_ms=None, snapshot_fetch=None, from_sidecar=False):
         c.events.append(("start", object_type))
         c._motion_event_ts = 1.0
 
-    async def stop():
+    async def stop(*, from_sidecar=False):
         c.events.append(("stop",))
         c._motion_event_ts = None
 
@@ -324,3 +328,41 @@ def test_on_demand_two_distant_animals_stay_two_objects():
     b = dict(STILL_CAT, coord=[800, 600, 100, 90])
     asyncio.run(c._on_ai_boxes([a, b]))
     assert a["track_id"] != b["track_id"]
+
+
+@pytest.mark.parametrize(("selection", "enrich"), [
+    ({"ai_sidecar": True}, True),
+    ({"detector": "builtin"}, True),
+    ({"detector": "builtin", "detector_events": "detect"}, False),
+], ids=["legacy", "enrich", "detect"])
+async def test_bundled_sidecar_uses_shared_loopback_api(selection, enrich, monkeypatch):
+    camera = make_cam(**{"ai_sidecar": False, "ai_sink_port": unused_port(), **selection})
+    camera._init_detection_sink()
+    camera._handle_stock_boxes = AsyncMock(return_value=web.Response(text="ok"))
+
+    started = asyncio.Event()
+    async def supervise(command, env):
+        assert command[0] == "node"
+        assert env.get("STATE_URL", "").endswith("/state") == enrich
+        started.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(camera, "_supervise_sidecar", supervise)
+    await camera.start_detector()
+    try:
+        camera._start_managed_sidecar()
+        await asyncio.wait_for(started.wait(), 1)
+        root = f"http://127.0.0.1:{camera.args.ai_sink_port}"
+        async with ClientSession() as client:
+            async with client.get(root + "/state") as response:
+                assert await response.json() == {"active": False}
+            async with client.get(root + "/settings") as response:
+                assert await response.json() == {}
+            async with client.post(root + "/detections", json={"boxes": []}) as response:
+                assert await response.text() == "ok"
+        camera._handle_stock_boxes.assert_awaited_once_with([], None)
+    finally:
+        await camera._stop_managed_sidecar()
+        await camera.close_detector()
+    assert camera._sidecar_task is None
+    assert camera.sink_runner is None

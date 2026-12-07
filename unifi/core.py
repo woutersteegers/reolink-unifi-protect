@@ -107,4 +107,13 @@ class Core(object):
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await self.cam.close()
 
-        await connect()
+        detector = self.cam._detector_provider()
+        if not detector and getattr(self.args, "detector_events", None):
+            raise ValueError("--detector-events requires an AI sidecar")
+        try:
+            if detector:
+                await self.cam.start_detector()
+            await connect()
+        finally:
+            if detector:
+                await self.cam.close_detector()
