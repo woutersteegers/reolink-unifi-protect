@@ -32,7 +32,9 @@ keywords = [
 
 
 [project.optional-dependencies]
+eufy = ["av"]
 test = [
+    "av",
     "pytest",
     "pytest-asyncio",
     "black",
@@ -47,10 +49,14 @@ all = ["unifi-cam-proxy[test]"]
 
 [project.scripts]
 unifi-cam-proxy = "unifi.main:main"
+unifi-eufy-auth = "unifi.cams.eufy:auth_main"
 
 
 [tool.setuptools]
 package-dir = { "unifi" = "unifi" }
+
+[tool.setuptools.package-data]
+"unifi.cams" = ["eufy/*.mjs"]
 
 
 [tool.setuptools.dynamic]

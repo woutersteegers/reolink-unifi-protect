@@ -3,6 +3,7 @@ import asyncio
 import logging
 import signal
 import sys
+from contextlib import AsyncExitStack
 from shutil import which
 
 import coloredlogs
@@ -19,12 +20,14 @@ from unifi.cams import (
     ReolinkNVRCam,
     RTSPCam,
 )
+from unifi.cams.eufy import EufyCam
 from unifi.core import Core
 from unifi.version import __version__
 
 CAMS = {
     "amcrest": DahuaCam,
     "dahua": DahuaCam,
+    "eufy": EufyCam,
     "frigate": FrigateCam,
     "hikvision": HikvisionCam,
     "lorex": DahuaCam,
@@ -186,13 +189,15 @@ async def run():
         logger.error("A valid token is required")
         sys.exit(1)
 
-    cam = klass(args, logger)
-    c = Core(args, cam, core_logger)
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     loop.add_signal_handler(signal.SIGTERM, task.cancel)
     try:
-        await c.run()
+        async with AsyncExitStack() as stack:
+            if klass is EufyCam:
+                await stack.enter_async_context(klass.adapter(args))
+            cam = klass(args, class_logger)
+            await Core(args, cam, core_logger).run()
     except asyncio.CancelledError:
         pass
     finally:
