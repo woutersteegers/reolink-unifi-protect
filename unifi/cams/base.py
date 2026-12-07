@@ -24,6 +24,7 @@ import aiohttp
 import packaging
 import websockets
 
+from unifi.camera_features import fetch_detector_features
 from unifi.core import RetryableError
 from unifi.hw_check import check_hw
 
@@ -504,6 +505,15 @@ class UnifiCamBase(metaclass=ABCMeta):
             flags["flash"] = True
             flags["hasFlash"] = True
             flags["flashRange"] = 10
+        flags.update(getattr(self.args, "camera_features", None) or {})
+        return flags
+
+    async def get_advertised_feature_flags(self) -> dict[str, Any]:
+        flags = await self.get_feature_flags()
+        port = getattr(self.args, "detector_capabilities_port", None)
+        if port is not None:
+            supported_types = {kind.value for kind in SmartDetectObjectType}
+            flags.update(await fetch_detector_features(port, supported_types))
         return flags
 
     async def _protect_login(self, session: "aiohttp.ClientSession") -> Optional[str]:
@@ -982,7 +992,7 @@ class UnifiCamBase(metaclass=ABCMeta):
             "totalLoad": 0.5474,
             "upgradeTimeoutSec": 150,
             "uptime": int(self.get_uptime()),
-            "features": await self.get_feature_flags(),
+            "features": await self.get_advertised_feature_flags(),
         }
         if getattr(self.args, "sysid", None):
             # Full identity block: Protect >=3.0 no longer copies `model`
@@ -1021,7 +1031,7 @@ class UnifiCamBase(metaclass=ABCMeta):
             msg["messageId"],
             {
                 "authToken": self.args.token,
-                "features": await self.get_feature_flags(),
+                "features": await self.get_advertised_feature_flags(),
             },
         )
 

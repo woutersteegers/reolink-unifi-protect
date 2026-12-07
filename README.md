@@ -162,6 +162,36 @@ detection zone and enable the detection types you want.
 change any of those flags later, remove the camera in Protect, put a fresh
 adoption token in `.env`, and `docker compose up -d --force-recreate`.
 
+### Camera capabilities
+
+Use `--camera-features JSON` before the camera subcommand to override the
+hardware capabilities advertised during adoption. Omitted fields use the
+camera adapter's defaults. For example, a camera without orientation or
+shutter controls can supply:
+
+```json
+{"horizontalFlip": false, "verticalFlip": false, "accelerometer": false, "shutterModes": []}
+```
+
+Other supported boolean fields are `microphone`, `speaker`, `hdr`, `wdr`,
+`hallwayMode`, `infrared`, `privacyMask`, `ptz`, `spotlight`, and `doorbell`.
+Overrides describe the camera to Protect and do not implement the controls.
+Protect may keep displaying controls mandated by its camera profile.
+
+Set `--detector-capabilities-port PORT` before the camera subcommand to
+read detection capabilities from `http://127.0.0.1:PORT/capabilities`.
+The detector returns a JSON object with a boolean `motion` and an
+`objectTypes` list containing any of `person`, `vehicle`, and `animal`.
+The proxy keeps the camera's defaults if the endpoint is unavailable
+or the response is invalid, and checks again on the next handshake.
+Audio detections stay disabled.
+
+For example, a detector that supplies motion zones and vehicle detections
+can return `{"motion": true, "objectTypes": ["vehicle"]}`. An explicit
+`false` for motion or an empty list of object types disables the respective
+advertisement. This exchange describes the detector's capabilities during
+the handshake.
+
 ## Notable flags added here
 
 The full, generated list is in [docs/FLAGS.md](docs/FLAGS.md); the main ones are below.
