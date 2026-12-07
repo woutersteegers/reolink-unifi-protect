@@ -78,8 +78,8 @@ class Core(object):
             except websockets.exceptions.InvalidStatusCode as e:
                 if e.status_code == 403:
                     self.logger.error(
-                        f"The token '{self.token}'"
-                        " is invalid. Please generate a new one and try again."
+                        "Protect rejected the adoption token. Use a fresh token or "
+                        "remove the saved click-to-adopt token before adopting again."
                     )
                 # Hitting rate-limiting
                 elif e.status_code == 429:
