@@ -104,16 +104,10 @@ services:
       - "${CAM_PASS}"
       # Real detection boxes arrive here from the ai-sidecar; the
       # GetAiState poller above stands down while reports are fresh.
+      - --http-bind-address
+      - "127.0.0.1"
       - --ai-sink-port
       - "7999"
-      - --ai-min-confidence
-      - "0.75"
-      # With the sidecar's LABEL_REMAP in place the animal label is real
-      # animals again (plus the low-confidence 30-40% scenery flicker
-      # that used to arrive as person) — 0.8 passes actual dogs while
-      # still burying the flicker.
-      - --ai-confidence-overrides
-      - "animal=0.6"
       # Audio must be re-encoded on FFmpeg 7.1 (the image's): copying this
       # camera's AAC (44.1k stereo) yields the config tag but ZERO audio
       # packets, in FLV and even in MKV, while decoding works. Protect then
@@ -152,6 +146,7 @@ services:
   reolink-ai-sidecar:
     build: ./ai-sidecar
     container_name: reolink-ai-sidecar
+    network_mode: service:reolink-floodlight-proxy
     restart: unless-stopped
     logging:
       driver: json-file
@@ -164,6 +159,7 @@ services:
       - CAM_IP=${CAM_IP}
       - CAM_USER=${CAM_USER}
       - CAM_PASS=${CAM_PASS}
-      - SINK_URL=http://reolink-floodlight-proxy:7999/detections
+      - SINK_URL=http://127.0.0.1:7999/detections
+      - AI_CONFIDENCE_OVERRIDES=animal=0.6
       # LABEL_REMAP no longer needed: the sidecar now decodes all
       # per-class wrapper copies itself and labels by confidence.

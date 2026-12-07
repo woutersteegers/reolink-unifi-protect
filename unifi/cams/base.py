@@ -24,6 +24,7 @@ import aiohttp
 import packaging
 import websockets
 
+from unifi.cams.ai_sidecar import CameraAiSidecar
 from unifi.core import RetryableError
 from unifi.hw_check import check_hw
 
@@ -59,10 +60,11 @@ class SmartDetectObjectType(Enum):
     ANIMAL = "animal"
 
 
-class UnifiCamBase(metaclass=ABCMeta):
+class UnifiCamBase(CameraAiSidecar, metaclass=ABCMeta):
     def __init__(self, args: argparse.Namespace, logger: logging.Logger) -> None:
         self.args = args
         self.logger = logger
+        self._init_ai_sidecar()
 
         self._msg_id: int = 0
         self._init_time: float = time.time()
@@ -83,6 +85,7 @@ class UnifiCamBase(metaclass=ABCMeta):
         # Smart-detect config pushed by Protect (ChangeSmartDetectSettings):
         # enabled classes, and the zone polygons the user drew in the UI.
         # None = not told yet, allow everything everywhere.
+        self.ai_settings: dict[str, Any] = {}
         self.smart_detect_enabled: Optional[set] = None
         self.smart_detect_zones: Optional[dict] = None
         self.smart_exclude_zones: Optional[dict] = None
@@ -110,6 +113,7 @@ class UnifiCamBase(metaclass=ABCMeta):
 
     @classmethod
     def add_parser(cls, parser: argparse.ArgumentParser) -> None:
+        cls._add_ai_sidecar_options(parser)
         parser.add_argument(
             "--ffmpeg-args",
             "-f",
@@ -1579,6 +1583,7 @@ class UnifiCamBase(metaclass=ABCMeta):
         # enabled classes live in an objectTypes list; honor them so the
         # Protect toggles actually control which events we forward.
         payload = msg.get("payload") or {}
+        self.ai_settings[msg["functionName"]] = payload
         types: Optional[set] = None
         containers = [payload, payload.get("smartDetectSettings") or {}]
         # Classes may sit per smart-detect zone; the event types are the
@@ -2065,6 +2070,7 @@ class UnifiCamBase(metaclass=ABCMeta):
         finally:
             self.close_streams()
             self._remove_scratch_files()
+            await self._close_ai_sidecar()
 
     def close_streams(self):
         for stream in list(self._ffmpeg_handles):
