@@ -70,6 +70,7 @@ class UnifiCamBase(CameraAiSidecar, metaclass=ABCMeta):
         self._init_time: float = time.time()
         self._streams: dict[str, str] = {}
         self._motion_snapshot: Optional[Path] = None
+        self._motion_snapshot_task: Optional[asyncio.Task] = None
         # The one scratch file motion snapshots are written to. Reused
         # across events: one leaked ~2MB JPEG per event filled the host's
         # docker.img in a few days.
@@ -114,6 +115,13 @@ class UnifiCamBase(CameraAiSidecar, metaclass=ABCMeta):
     @classmethod
     def add_parser(cls, parser: argparse.ArgumentParser) -> None:
         cls._add_ai_sidecar_options(parser)
+        parser.add_argument(
+            "--recording-timing-port",
+            type=int,
+            choices=range(1, 65536),
+            metavar="PORT",
+            help="Send confirmed primary recording frame timestamps to this loopback UDP port",
+        )
         parser.add_argument(
             "--ffmpeg-args",
             "-f",
@@ -597,6 +605,7 @@ class UnifiCamBase(CameraAiSidecar, metaclass=ABCMeta):
         descriptors: Optional[list] = None,
         *,
         frame_wall_ms: Optional[int] = None,
+        defer_snapshot: bool = False,
     ) -> None:
         if not self._motion_event_ts:
             stamp = frame_wall_ms if object_type else None
@@ -676,6 +685,10 @@ class UnifiCamBase(CameraAiSidecar, metaclass=ABCMeta):
             )
             self._motion_event_ts = time.time()
             self._motion_object_type = object_type
+            self._motion_snapshot_task = None
+            if defer_snapshot:
+                self._motion_snapshot = None
+                return
 
             # Capture snapshot at beginning of motion event for thumbnail.
             # Written next to the destination and swapped in atomically:
@@ -1685,7 +1698,10 @@ class UnifiCamBase(CameraAiSidecar, metaclass=ABCMeta):
             # Per-object crop announced in smartDetectSnapshots.
             path = self._smart_snapshot_files[filename]
         elif snapshot_type in ["motionSnapshot", "smartDetectZoneSnapshot"]:
-            path = self._motion_snapshot
+            event_id = self._motion_event_id
+            if task := self._motion_snapshot_task:
+                await asyncio.shield(task)
+            path = self._motion_snapshot if self._motion_event_id == event_id else None
         else:
             path = await self.get_snapshot()
             # The capture process this starts (or restarts) takes a moment to produce
@@ -2000,23 +2016,43 @@ class UnifiCamBase(CameraAiSidecar, metaclass=ABCMeta):
             if is_dead:
                 self.stop_video_stream(stream_index)
             source = await self.get_stream_source(stream_index)
-            # ffmpeg muxes HEVC into FLV as Enhanced-RTMP hvc1 extended
-            # tags, which Protect ingests but cannot decode; hevc_flv
-            # rewrites them into UniFi's codec-id-8 framing (see module).
-            hevc_filter = ""
-            if self._emits_h265(stream_index):
-                hevc_filter = f"{sys.executable} -m unifi.hevc_flv | "
-            cmd = (
+            output_args = self.get_extra_ffmpeg_args(stream_index)
+            ffmpeg = (
                 "ffmpeg -nostdin -loglevel error -y"
                 f" {self.get_base_ffmpeg_args(stream_index)} -rtsp_transport"
                 f" {self.args.rtsp_transport} -i {shlex.quote(source)}"
-                f" {self.get_extra_ffmpeg_args(stream_index)}"
-                f"{self.get_audio_resync_args(stream_index)} -metadata"
-                f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -m"
-                " unifi.clock_sync"
-                f" {'--write-timestamps' if self._needs_flv_timestamps else ''} | nc"
-                f" {destination[0]} {destination[1]}"
+                f" {output_args}{self.get_audio_resync_args(stream_index)}"
+                f" -metadata streamName={stream_name}"
             )
+            clock_sync = f"{sys.executable} -m unifi.clock_sync"
+            if self._needs_flv_timestamps:
+                clock_sync += " --write-timestamps"
+            hevc = self._emits_h265(stream_index)
+            # Convert Enhanced-RTMP HEVC tags to Protect's codec-id-8 framing.
+            hevc_filter = f"{sys.executable} -m unifi.hevc_flv | " if hevc else ""
+            pipeline = f"{ffmpeg} -f flv - | {hevc_filter}{clock_sync}"
+            port = getattr(self.args, "recording_timing_port", None)
+            if (
+                port
+                and stream_index == "video1"
+                and urllib.parse.urlsplit(source).scheme in ("rtsp", "rtsps")
+            ):
+                options = shlex.split(output_args)
+                video_codec = next(
+                    (
+                        value
+                        for flag, value in reversed(list(zip(options, options[1:])))
+                        if flag in ("-c", "-codec", "-c:v", "-codec:v")
+                    ),
+                    None,
+                )
+                if video_codec == "copy":
+                    codec = "hevc" if hevc else "h264"
+                    pipeline = (
+                        f"{clock_sync} --recording-timing-port {port}"
+                        f" --video-codec {codec} --ffmpeg-command {shlex.quote(ffmpeg)}"
+                    )
+            cmd = f"{pipeline} | nc {destination[0]} {destination[1]}"
 
             if is_dead:
                 self.logger.warn(f"Previous ffmpeg process for {stream_index} died.")

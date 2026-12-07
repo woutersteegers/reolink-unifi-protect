@@ -68,3 +68,36 @@ Use `--http-bind-address 127.0.0.1` with `--http-api` or
 `--ai-sink-port` when the caller runs on the same host. These endpoints
 do not authenticate callers. A bundled sidecar's detection input remains
 loopback-only.
+
+## Recording frame timestamps
+
+Use `--recording-timing-port PORT` to receive primary recording timestamps
+on loopback UDP. The primary RTSP input must copy H.264 or HEVC video and
+supply RTCP Sender Reports. FFmpeg must expose producer reference time in its
+`framecrc` output.
+
+Each 32-byte datagram contains a 16-byte recording session ID followed by
+the frame's camera capture time in Unix microseconds and its Protect
+presentation time in Unix milliseconds. Both integers are signed 64-bit
+big-endian values. A new recording process generates a new session ID.
+Frames without confirmed source timing produce no datagram. The feed does
+not require any changes to the video sent to Protect.
+
+The detector compares the capture timestamp of its decoded frame with this
+feed and reports the matched Protect timestamp as `frameWallMs` in
+`POST /detections`. If capture timing is unavailable, the detector can omit
+`frameWallMs` to use arrival time. A recorder restart changes the session
+ID, so the detector should clear cached matches from the previous session.
+
+## Exact-frame detection thumbnails
+
+Set `--detector-thumbnail-port PORT` on any camera source to enable exact-frame
+event previews and object crops. A detector can include its positive integer
+`frameReadNs` in a `POST /detections` box report. The proxy fetches
+`GET /frame/{frameReadNs}` from the detector on loopback and uses the JPEG
+for the event preview and any new object crops from the report.
+
+The fetch runs in the background and is limited to one second and 4 MiB.
+If the referenced JPEG is missing or invalid, the detection still reaches
+Protect. Reports without a frame reference continue to use camera snapshots.
+The frame reference identifies the image independently of the box timestamp.

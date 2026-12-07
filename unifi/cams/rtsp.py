@@ -11,7 +11,8 @@ from typing import Optional
 
 import aiohttp
 
-from unifi.cams.base import SmartDetectObjectType, UnifiCamBase, jpeg_size
+from unifi.cams.base import SmartDetectObjectType, UnifiCamBase
+from unifi.cams.base import jpeg_size as _jpeg_size
 from unifi.cams.reolink import (
     add_reolink_sidecar_options,
     log_reolink_sidecar_line,
@@ -20,6 +21,9 @@ from unifi.cams.reolink import (
 from unifi.reolink_isp import ReolinkIsp
 from unifi.reolink_light import ReolinkLight
 from unifi.reolink_ptz import ReolinkPtz
+
+# Keep the existing RTSP module import available.
+jpeg_size = _jpeg_size
 
 
 class RTSPCam(UnifiCamBase):
@@ -272,68 +276,7 @@ class RTSPCam(UnifiCamBase):
                 if not snap.exists():
                     return
                 src = snap
-            ts_ms = int(round(time.time() * 1000))
-
-            # Size the crop from the frame actually being cropped: the snapshot
-            # can be the small sub-stream image, not the main stream's size.
-            size = jpeg_size(src)
-            if size:
-                fw, fh = size
-            else:
-                fw = int(getattr(self.args, "hi_width", 0) or 1920)
-                fh = int(getattr(self.args, "hi_height", 0) or 1080)
-            x, y, w, h = (float(c) for c in coord)
-            box_w, box_h = w * fw / 1000, h * fh / 1000
-            cx, cy = (x + w / 2) * fw / 1000, (y + h / 2) * fh / 1000
-            side = int(min(fw, fh, max(320, min(fh, max(box_w, box_h) * 2.2))))
-            left = int(min(max(cx - side / 2, 0), fw - side))
-            top = int(min(max(cy - side / 2, 0), fh - side))
-
-            fname = f"detect_{tracker_id}.jpg"
-            out = Path(self.snapshot_dir, fname)
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg",
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                str(src),
-                "-vf",
-                f"crop={side}:{side}:{left}:{top}",
-                str(out),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(proc.wait(), timeout=15)
-            if proc.returncode != 0 or not out.exists():
-                self.logger.warning(f"Object crop failed for tracker {tracker_id}")
-                return
-            self._smart_snapshot_files[fname] = out
-            self.prune_stale_crops()
-            if not self._motion_event_ts:
-                # Event already ended; the stop payload went out without
-                # this crop and appending now would pollute the next one.
-                return
-            self._smart_snapshots.append(
-                {
-                    "trackerID": int(tracker_id),
-                    "clockBestMonotonic": int(self.get_uptime()),
-                    "clockBestWall": ts_ms,
-                    "confidenceLevel": 90,
-                    "coord": [int(c) for c in coord],
-                    "framingRect": [int(c) for c in coord],
-                    "reVerifyEligible": False,
-                    "smartDetectSnapshot": fname,
-                    "smartDetectSnapshotHeight": side,
-                    "smartDetectSnapshotType": kind,
-                    "smartDetectSnapshotName": fname,
-                    "smartDetectSnapshotWidth": side,
-                }
-            )
-            self.logger.info(
-                f"Object crop ready: {kind}#{tracker_id}"
-                f" {side}x{side}@{left},{top} -> {fname}"
-            )
+            await self._save_object_crop(src, tracker_id, kind, coord)
         except Exception:
             self.logger.exception("Failed to build object crop")
         finally:

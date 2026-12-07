@@ -1,9 +1,12 @@
 """Receive and forward AI box reports from a camera source's sidecar."""
 
 import asyncio
+import tempfile
 import time
+from pathlib import Path
 from typing import Optional
 
+import aiohttp
 from aiohttp import web
 from websockets.exceptions import ConnectionClosed
 
@@ -17,6 +20,7 @@ class CameraAiSidecar:
     def _init_ai_sidecar(self):
         self.sink_runner = None
         self._motion_api_runner = None
+        self._detector_crop_dir = None
         self._sink_last_ts = 0.0
         self._sink_last_boxes_ts = 0.0
         self._ai_active_lead = None
@@ -41,6 +45,11 @@ class CameraAiSidecar:
             default=0,
             type=int,
             help="Port for the legacy motion HTTP API (default: disabled)",
+        )
+        parser.add_argument(
+            "--detector-thumbnail-port",
+            type=int,
+            help="Read exact detection-frame JPEGs from this loopback HTTP port",
         )
         parser.add_argument(
             "--ai-sink-port",
@@ -229,6 +238,9 @@ class CameraAiSidecar:
         self._sidecar_task = asyncio.create_task(self._supervise_sidecar(*sidecar))
 
     async def _close_ai_sidecar(self):
+        if self._detector_crop_dir is not None:
+            self._detector_crop_dir.cleanup()
+            self._detector_crop_dir = None
         if self._motion_api_runner is not None:
             await self._motion_api_runner.cleanup()
             self._motion_api_runner = None
@@ -312,8 +324,20 @@ class CameraAiSidecar:
             return web.Response(
                 status=400, text="frameWallMs must be epoch milliseconds"
             )
+        frame_options = {}
+        reference = data.get("frameReadNs")
+        if reference is not None and getattr(
+            self.args, "detector_thumbnail_port", None
+        ):
+            if type(reference) is not int or not 0 < reference < 10**20:
+                return web.Response(status=400, text="invalid frameReadNs")
+            frame_options["frame_reference"] = reference
+            if stamp is None:
+                stamp = time.time_ns() // 1_000_000
         try:
-            await self._receive_ai_boxes(data.get("boxes") or [], frame_wall_ms=stamp)
+            await self._receive_ai_boxes(
+                data.get("boxes") or [], frame_wall_ms=stamp, **frame_options
+            )
         except Exception:
             self.logger.exception("Failed to process AI box report")
         return web.Response(text="ok")
@@ -326,7 +350,11 @@ class CameraAiSidecar:
                 await self._on_ai_boxes(boxes, **kwargs)
 
     async def _on_ai_boxes(
-        self, boxes: list, *, frame_wall_ms: Optional[int] = None
+        self,
+        boxes: list,
+        *,
+        frame_wall_ms: Optional[int] = None,
+        frame_reference: Optional[int] = None,
     ) -> None:
         from unifi.cams.base import SmartDetectObjectType
 
@@ -372,6 +400,10 @@ class CameraAiSidecar:
             detail = ", ".join(
                 f"{d['objectType']}@{d['confidenceLevel']}%" for d in descriptors
             )
+            prior_event = self._motion_event_id if self._motion_event_ts else None
+            snapshot_options = (
+                {"defer_snapshot": True} if frame_reference is not None else {}
+            )
             if not self._motion_event_ts:
                 self.logger.info(f"AI boxes: {detail} — starting smart event")
                 self._ai_crops_made = set()
@@ -379,6 +411,7 @@ class CameraAiSidecar:
                     SmartDetectObjectType(lead),
                     descriptors=descriptors,
                     frame_wall_ms=frame_wall_ms,
+                    **snapshot_options,
                 )
                 self._ai_active_lead = lead
                 if standalone:
@@ -403,6 +436,7 @@ class CameraAiSidecar:
                     SmartDetectObjectType(lead),
                     descriptors=descriptors,
                     frame_wall_ms=frame_wall_ms,
+                    **snapshot_options,
                 )
                 # Carry the crops over to the retyped event.
                 self._smart_snapshots = saved_crops
@@ -413,15 +447,38 @@ class CameraAiSidecar:
                 await self.trigger_motion_update(
                     descriptors, frame_wall_ms=frame_wall_ms
                 )
-            if make_crop := getattr(self, "_make_object_crop", None):
+            if frame_reference is not None or getattr(self, "_make_object_crop", None):
                 made = getattr(self, "_ai_crops_made", None)
                 if made is None:
                     made = self._ai_crops_made = set()
+                pending = []
                 for d in descriptors:
                     if d["trackerID"] not in made:
                         made.add(d["trackerID"])
+                        pending.append(d)
+                if frame_reference is not None:
+                    event_id = self._motion_event_id
+                    preview = prior_event != event_id
+                    if preview or pending:
+                        frame = self._spawn_request(
+                            self._fetch_detection_frame(
+                                frame_reference, event_id, preview
+                            )
+                        )
+                        if preview:
+                            self._motion_snapshot_task = frame
+                        if pending:
+                            self._spawn_request(
+                                self._crop_detection_frame(
+                                    frame, pending, event_id, frame_wall_ms
+                                )
+                            )
+                else:
+                    for d in pending:
                         asyncio.create_task(
-                            make_crop(d["trackerID"], d["objectType"], d["coord"])
+                            self._make_object_crop(
+                                d["trackerID"], d["objectType"], d["coord"]
+                            )
                         )
         elif standalone:
             await self._clear_idle_ai_event()
@@ -434,3 +491,154 @@ class CameraAiSidecar:
             self.logger.info("AI boxes clear — ending smart event")
             await self.trigger_motion_stop()
             self._ai_active_lead = None
+
+    def _crop_directory(self):
+        directory = getattr(self, "snapshot_dir", None)
+        if directory:
+            return directory
+        if self._detector_crop_dir is None:
+            self._detector_crop_dir = tempfile.TemporaryDirectory(
+                prefix="detector-crops-"
+            )
+        return self._detector_crop_dir.name
+
+    async def _save_object_crop(
+        self,
+        source: Path,
+        tracker_id: int,
+        kind: str,
+        coord: list,
+        *,
+        frame_wall_ms: Optional[int] = None,
+        event_id: Optional[int] = None,
+    ) -> None:
+        from unifi.cams.base import jpeg_size
+
+        try:
+            ts_ms = frame_wall_ms
+            if ts_ms is None:
+                ts_ms = int(round(time.time() * 1000))
+
+            # Size the crop from the frame actually being cropped: the snapshot
+            # can be the small sub-stream image, not the main stream's size.
+            size = jpeg_size(source)
+            if size:
+                fw, fh = size
+            else:
+                fw = int(getattr(self.args, "hi_width", 0) or 1920)
+                fh = int(getattr(self.args, "hi_height", 0) or 1080)
+            x, y, w, h = (float(c) for c in coord)
+            box_w, box_h = w * fw / 1000, h * fh / 1000
+            cx, cy = (x + w / 2) * fw / 1000, (y + h / 2) * fh / 1000
+            side = int(min(fw, fh, max(320, min(fh, max(box_w, box_h) * 2.2))))
+            left = int(min(max(cx - side / 2, 0), fw - side))
+            top = int(min(max(cy - side / 2, 0), fh - side))
+
+            fname = f"detect_{tracker_id}.jpg"
+            if event_id is not None:
+                fname = f"detect_{event_id}_{tracker_id}.jpg"
+            dst = Path(self._crop_directory(), fname)
+            out = source.with_name(fname) if event_id is not None else dst
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source),
+                "-vf",
+                f"crop={side}:{side}:{left}:{top}",
+                str(out),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=15)
+            if proc.returncode != 0 or not out.exists():
+                self.logger.warning(f"Object crop failed for tracker {tracker_id}")
+                return
+            if event_id is not None:
+                if self._motion_event_id != event_id or not self._motion_event_ts:
+                    return
+                out.replace(dst)
+            self._smart_snapshot_files[fname] = dst
+            self.prune_stale_crops()
+            if not self._motion_event_ts:
+                # Event already ended; the stop payload went out without
+                # this crop and appending now would pollute the next one.
+                return
+            self._smart_snapshots.append(
+                {
+                    "trackerID": int(tracker_id),
+                    "clockBestMonotonic": int(self.get_uptime()),
+                    "clockBestWall": ts_ms,
+                    "confidenceLevel": 90,
+                    "coord": [int(c) for c in coord],
+                    "framingRect": [int(c) for c in coord],
+                    "reVerifyEligible": False,
+                    "smartDetectSnapshot": fname,
+                    "smartDetectSnapshotHeight": side,
+                    "smartDetectSnapshotType": kind,
+                    "smartDetectSnapshotName": fname,
+                    "smartDetectSnapshotWidth": side,
+                }
+            )
+            self.logger.info(
+                f"Object crop ready: {kind}#{tracker_id}"
+                f" {side}x{side}@{left},{top} -> {fname}"
+            )
+        except Exception:
+            self.logger.exception("Failed to build object crop")
+
+    async def _fetch_detection_frame(self, reference, event_id, preview):
+        port = self.args.detector_thumbnail_port
+        url = f"http://127.0.0.1:{port}/frame/{reference}"
+        image = bytearray()
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=1)
+            ) as session:
+                async with session.get(url, allow_redirects=False) as response:
+                    if response.status != 200 or response.content_type != "image/jpeg":
+                        return None
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        if len(image) + len(chunk) > 4 * 1024 * 1024:
+                            return None
+                        image.extend(chunk)
+            if not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):
+                return None
+            if preview and self._motion_event_ts and self._motion_event_id == event_id:
+                dst = self._motion_snapshot_scratch()
+                part = dst.with_name(dst.name + ".part")
+                try:
+                    part.write_bytes(image)
+                    part.replace(dst)
+                    self._motion_snapshot = dst
+                finally:
+                    part.unlink(missing_ok=True)
+            return image
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            return None
+
+    async def _crop_detection_frame(self, frame, descriptors, event_id, frame_wall_ms):
+        image = await frame
+        if not image or self._motion_event_id != event_id or not self._motion_event_ts:
+            return
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="detector-frame-", dir=self._crop_directory()
+            ) as directory:
+                source = Path(directory, "frame.jpg")
+                source.write_bytes(image)
+                for d in descriptors:
+                    if self._motion_event_id != event_id or not self._motion_event_ts:
+                        break
+                    await self._save_object_crop(
+                        source,
+                        d["trackerID"],
+                        d["objectType"],
+                        d["coord"],
+                        frame_wall_ms=frame_wall_ms,
+                        event_id=event_id,
+                    )
+        except OSError:
+            self.logger.exception("Failed to stage detector frame for cropping")
