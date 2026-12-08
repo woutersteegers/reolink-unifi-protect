@@ -4,6 +4,7 @@
 // heartbeat, mapped to Protect's 0-1000 [x, y, w, h] space.
 import { ReolinkBaichuanApi } from "@apocaliss92/nodelink-js";
 import { decodeCopies } from "./decode.mjs";
+import { createBoxReporter } from "./box-policy.mjs";
 
 const HOST = process.env.CAM_IP;
 const USER = process.env.CAM_USER || "admin";
@@ -134,16 +135,13 @@ function mapNodelinkBoxes(event) {
 // Steady heartbeat (empty reports included) so the proxy can time out
 // an event when boxes disappear without needing its own poller.
 let posting = !STATE_URL;
-async function postOnce() {
-  try {
-    await fetch(SINK, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ boxes: latest }),
-    });
-  } catch (e) {
-    console.error("sink post failed:", e.message);
-  }
+const reportBoxes = createBoxReporter(SINK, Boolean(STATE_URL), process.env);
+let reporting;
+function postOnce() {
+  reporting ??= reportBoxes(latest)
+    .catch(e => console.error("sink post failed:", e.message))
+    .finally(() => { reporting = undefined; });
+  return reporting;
 }
 setInterval(() => {
   if (posting) void postOnce();
@@ -193,8 +191,9 @@ async function session() {
           await api.offObjectDetections(handler, opts);
           streaming = false;
           latest = [];
-          await postOnce(); // final empty report so the proxy can end the event
           posting = false;
+          await reporting;
+          await postOnce(); // final empty report
           console.log("stream off");
         }
       }

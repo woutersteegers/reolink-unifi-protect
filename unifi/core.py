@@ -92,11 +92,13 @@ class Core(object):
                 self.logger.info(f"Connection to {self.host} refused.")
                 return True
 
-            tasks = [
-                asyncio.create_task(self.cam._run(ws)),
-                asyncio.create_task(self.cam.run()),
-            ]
+            tasks = []
             try:
+                await self.cam._start_http_services()
+                tasks = [
+                    asyncio.create_task(self.cam._run(ws)),
+                    asyncio.create_task(self.cam.run()),
+                ]
                 await asyncio.gather(*tasks)
             except RetryableError:
                 return True

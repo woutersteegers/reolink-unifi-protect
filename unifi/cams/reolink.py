@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 import tempfile
 from pathlib import Path
 
@@ -9,6 +10,89 @@ import reolinkapi
 from yarl import URL
 
 from unifi.cams.base import UnifiCamBase
+
+
+def add_reolink_sidecar_options(parser):
+    parser.add_argument(
+        "--ai-sidecar-profile",
+        default="main",
+        choices=["main", "sub"],
+        help="Baichuan stream the boxes are read from. Doorbells carry them on"
+        " the main stream only",
+    )
+    parser.add_argument(
+        "--ai-sidecar-path",
+        default="/opt/ai-sidecar/index.mjs",
+        help="Where the sidecar script lives in the image",
+    )
+    parser.add_argument(
+        "--ai-min-confidence",
+        default=0.75,
+        type=float,
+        help="Ignore AI detections below this confidence (0-1)",
+    )
+    parser.add_argument(
+        "--ai-min-movement",
+        default=10,
+        type=int,
+        help="Suppress boxes until they move this far (0-1000 units;"
+        " kills stationary false positives like buildings; 0 disables)",
+    )
+    parser.add_argument(
+        "--ai-movement-box-ratio",
+        default=0.25,
+        type=float,
+        help="Movement must also exceed this fraction of the box's"
+        " smaller side, so box-size jitter on large static objects"
+        " doesn't count as motion (0 = use --ai-min-movement only)",
+    )
+    parser.add_argument(
+        "--ai-movement-reports",
+        default=2,
+        type=int,
+        help="Consecutive box reports (~0.4s apart) that must show the"
+        " movement before a track counts as moving; 1 = no smoothing",
+    )
+    parser.add_argument(
+        "--ai-confidence-overrides",
+        default="",
+        help="Per-class minimum confidence, e.g. 'animal=0.9' — for"
+        " classes the camera misfires on (a person read as dog_cat)",
+    )
+
+
+def reolink_sidecar_command(args, port):
+    env = dict(os.environ)
+    env.update(
+        {
+            "CAM_IP": str(args.reolink_ai_host),
+            "CAM_USER": str(args.reolink_ai_user),
+            "CAM_PASS": str(args.reolink_ai_password),
+            "SINK_URL": f"http://127.0.0.1:{port}/detections",
+            "PROFILE": args.ai_sidecar_profile,
+            "AI_CLASSES": args.ai_classes,
+            "AI_MIN_CONFIDENCE": str(args.ai_min_confidence),
+            "AI_CONFIDENCE_OVERRIDES": args.ai_confidence_overrides,
+            "AI_MIN_MOVEMENT": str(args.ai_min_movement),
+            "AI_MOVEMENT_BOX_RATIO": str(args.ai_movement_box_ratio),
+            "AI_MOVEMENT_REPORTS": str(args.ai_movement_reports),
+        }
+    )
+    if not args.ai_sidecar_always_on:
+        env["STATE_URL"] = f"http://127.0.0.1:{port}/state"
+    return ("node", args.ai_sidecar_path), env
+
+
+def log_reolink_sidecar_line(logger, line: str) -> None:
+    if (
+        line.startswith(
+            ("baichuan login", "stream on", "stream off", "sink post failed")
+        )
+        or "session ended" in line
+    ):
+        logger.info(f"AI sidecar: {line}")
+    else:
+        logger.debug(f"AI sidecar: {line}")
 
 
 class Reolink(UnifiCamBase):
