@@ -334,3 +334,29 @@ def test_timestamp_restart_sends_a_marker_at_once(monkeypatch):
     marker, _ = pairs[0]
     wall = amf_number(marker["payload"], "wallClock") / 1000
     assert wall == pytest.approx(START + arrivals[10], abs=0.0002)
+
+
+def test_only_genuine_producer_time_reaches_the_recording_clock():
+    def reference_box(pts, capture_ms):
+        ntp = ((2_208_988_800_000 + capture_ms) << 32) // 1000
+        return struct.pack(">I4sIIQq", 32, b"prft", 0x01000018, 1, ntp, pts)
+
+    reported = []
+    timing = clock_sync.FrameTiming(
+        lambda capture, wall: reported.append((capture, wall))
+    )
+    producer = io.BytesIO(
+        reference_box(0, 1_000) + reference_box(67, 1_067) + reference_box(134, 1_134)
+    )
+    packets = io.BytesIO(
+        b"#tb 0: 1/90000\n"
+        b"0, 6030, 6030, 0, 6, 0x0\n"
+        b"0, 12060, 12060, 0, 6, 0x0, S=1, Producer Reference Time, 16, 0x1\n"
+    )
+    timing.read(producer, clock_sync.producer_times, "capture")
+    timing.add(67, "wall", 2000)
+    timing.add(134, "wall", 2067)
+    assert reported == []
+
+    timing.read(packets, clock_sync.packet_references, "reference")
+    assert reported == [(1_134_000, 2067)]
