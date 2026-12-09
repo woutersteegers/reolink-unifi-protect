@@ -334,3 +334,42 @@ def test_timestamp_restart_sends_a_marker_at_once(monkeypatch):
     marker, _ = pairs[0]
     wall = amf_number(marker["payload"], "wallClock") / 1000
     assert wall == pytest.approx(START + arrivals[10], abs=0.0002)
+
+
+def test_source_clock_survives_a_relay_timestamp_reset(monkeypatch):
+    def capture(locally_zeroed_at):
+        absolute_base = START * 1000 + locally_zeroed_at
+        metadata = clock_sync.FLVObject()
+        metadata["streamName"] = "garage-fixture"
+        frames = [clock_sync.create_script_tag("onMetaData", metadata, 0)]
+        frames += [
+            flv_tag(9, pts - locally_zeroed_at, b"\x17\x01" + bytes(8))
+            for pts in (3000, 4000)
+        ]
+        source = io.BytesIO(
+            b"FLV\x01\x05\x00\x00\x00\x09" + bytes(4) + b"".join(frames)
+        )
+        output = io.BytesIO()
+        monkeypatch.setattr(clock_sync, "write", output.write)
+
+        class Timing:
+            @property
+            def source_base_ms(self):
+                # Protect can associate the socket with its ingest point even
+                # before timing is ready and the relay can emit video frames.
+                [first] = read_stream(output.getvalue())
+                assert first["payload"].startswith(b"\x02\x00\x0aonMetaData")
+                assert b"garage-fixture" in first["payload"]
+                return int(absolute_base)
+
+        clock_sync.stream(source=source, capture_timing=Timing())
+        tags = read_stream(output.getvalue())
+        assert [tag["type"] for tag in tags] == [18, 18, 18, 9, 9]
+        marker = tags[1]
+        assert b"onClockSync" in marker["payload"]
+        anchor = amf_number(marker["payload"], "wallClock") - amf_number(
+            marker["payload"], "streamClock"
+        )
+        return [anchor + t["seconds"] * 1000 for t in tags if t["type"] == 9]
+
+    assert capture(0) == capture(3000) == [START * 1000 + 3000, START * 1000 + 4000]

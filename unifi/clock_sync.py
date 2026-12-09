@@ -11,6 +11,7 @@ import argparse
 import struct
 import sys
 import time
+from itertools import chain
 
 from flvlib3.astypes import FLVObject
 from flvlib3.primitives import make_ui8, make_ui32
@@ -121,7 +122,38 @@ def write_timestamp_trailer(is_packet, ts):
 
 
 def main(args):
-    source = sys.stdin.buffer
+    stream()
+
+
+def flv_tags(source):
+    while len(header := read_bytes(source, 12)) == 12:
+        arrived = time.time()
+        payload_size = int.from_bytes(header[1:4], "big")
+        timestamp = struct.unpack(">i", header[7:8] + header[4:7])[0]
+        payload = read_bytes(source, payload_size)
+        previous_size = read_bytes(source, 3)
+        yield header, payload, previous_size, timestamp, arrived
+
+
+def source_clock_tags(tags, timing):
+    # Read FLV while the tee timing pipes fill. Waiting on timing without
+    # reading FLV can block FFmpeg on its first large keyframe.
+    queued = []
+    size = 0
+    for tag in tags:
+        queued.append(tag)
+        size += len(tag[0]) + len(tag[1]) + len(tag[2])
+        if (base := timing.source_base_ms) is not None:
+            earliest = min(0, *(item[3] for item in queued))
+            return chain(queued, tags), base, earliest
+        if len(queued) >= 240 or size > 16 * 1024 * 1024:
+            break
+    raise OSError("Protect relay received no verified source clock")
+
+
+def stream(*, source=None, capture_timing=None):
+    if source is None:
+        source = sys.stdin.buffer
 
     header = read_bytes(source, 3)
 
@@ -144,46 +176,38 @@ def main(args):
     clock = TrailerClock()
     # Media timestamp (ms) of the tag the last onClockSync went out with.
     last_sync = None
-    i = 0
-    while True:
-        # Packet structure from Wikipedia:
-        #
-        # Size of previous packet	uint32_be	0	For first packet set to NULL
-        #
-        # Packet Type	uint8	18	For first packet set to AMF Metadata
-        # Payload Size	uint24_be	varies	Size of packet data only
-        # Timestamp Lower	uint24_be	0	For first packet set to NULL
-        # Timestamp Upper	uint8	0	Extension to create a uint32_be value
-        # Stream ID	uint24_be	0	For first stream of same type set to NULL
-        #
-        # Payload Data	freeform	varies	Data as defined by packet type
-
-        header = read_bytes(source, 12)
-        if len(header) != 12:
-            write(header)
+    tags = flv_tags(source)
+    if capture_timing is not None:
+        metadata = next(tags, None)
+        if metadata is None:
             return
-
-        # Packet type
+        header, payload, previous_size, _, _ = metadata
+        # Protect looks up the ingest point using streamName in the first tag.
+        # Send the FFmpeg metadata before waiting for the shared capture clock.
+        if header[0] != 18 or not (header[-1:] + payload).startswith(
+            b"\x02\x00\x0aonMetaData"
+        ):
+            raise OSError("Protect relay must start with an onMetaData tag")
+        write(header + payload + previous_size)
+        write_timestamp_trailer(False, 0)
+        tags, source_base, media_origin = source_clock_tags(tags, capture_timing)
+    for header, payload, previous_size, timestamp, arrived in tags:
         packet_type = header[0]
-
-        # Get payload size to know how many bytes to read
-        high, low = struct.unpack(">BH", header[1:4])
-        payload_size = (high << 16) + low
-
-        # Get timestamp to inject into clock sync tag
-        low_high = header[4:8]
-        combined = bytes([low_high[3]]) + low_high[:3]
-        timestamp = struct.unpack(">i", combined)[0]
-
-        now = time.time()
-        trailer_ts = clock.stamp(timestamp / 1000.0, now - start)
-        if last_sync is None:
-            last_sync = timestamp
+        if capture_timing is not None:
+            trailer_ts = (timestamp - media_origin) / 1000
+        else:
+            trailer_ts = clock.stamp(timestamp / 1000.0, arrived - start)
+            if last_sync is None:
+                last_sync = timestamp
         # Every SYNC_INTERVAL_MS of MEDIA time (arrival is bursty, so counting
         # wall-clock seconds made the marker land on a different frame each
         # time), and at once when the mapping jumps: the timestamps restart
         # or the trailer clock re-anchors after a stall.
-        if abs(timestamp - last_sync) >= SYNC_INTERVAL_MS or clock.reanchored:
+        if (
+            last_sync is None
+            or abs(timestamp - last_sync) >= SYNC_INTERVAL_MS
+            or clock.reanchored
+        ):
             last_sync = timestamp
             # Insert a custom packet every so often for time synchronization
             data = FLVObject()
@@ -192,7 +216,14 @@ def main(args):
             # The wall-clock of THIS tag on the trailer timeline, not the
             # moment it arrived: with arrival time, a marker inside a burst
             # disagreed with the trailers by up to the length of the burst.
-            data["wallClock"] = (start + trailer_ts) * 1000
+            if capture_timing is not None:
+                # Protect subtracts the marker's stream clock, then adds the
+                # relative time in each trailer. Together they reconstruct
+                # the Eufy input's absolute capture time for this tag.
+                data["streamClock"] = timestamp - media_origin
+                data["wallClock"] = source_base + timestamp
+            else:
+                data["wallClock"] = (start + trailer_ts) * 1000
             packet_to_inject = create_script_tag("onClockSync", data, timestamp)
             write(packet_to_inject)
 
@@ -236,22 +267,10 @@ def main(args):
             # Write 15 byte trailer
             write_timestamp_trailer(False, trailer_ts)
 
-            # Write rest of original packet minus previous packet size
-            write(header)
-            write(read_bytes(source, payload_size))
-        else:
-            # Write the original packet
-            write(header)
-            write(read_bytes(source, payload_size))
-
-        # Write previous packet size
-        write(read_bytes(source, 3))
-
-        # Write 15 byte trailer
+        write(header)
+        write(payload)
+        write(previous_size)
         write_timestamp_trailer(packet_type == 9, trailer_ts)
-
-        # Write mpma tag
-        i += 1
 
 
 def parse_args():
