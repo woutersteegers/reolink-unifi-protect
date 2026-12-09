@@ -178,6 +178,18 @@ def stream(*, source=None, capture_timing=None):
     last_sync = None
     tags = flv_tags(source)
     if capture_timing is not None:
+        metadata = next(tags, None)
+        if metadata is None:
+            return
+        header, payload, previous_size, _, _ = metadata
+        # Protect looks up the ingest point using streamName in the first tag.
+        # Send the FFmpeg metadata before waiting for the shared capture clock.
+        if header[0] != 18 or not (header[-1:] + payload).startswith(
+            b"\x02\x00\x0aonMetaData"
+        ):
+            raise OSError("Protect relay must start with an onMetaData tag")
+        write(header + payload + previous_size)
+        write_timestamp_trailer(False, 0)
         tags, source_base, media_origin = source_clock_tags(tags, capture_timing)
     for header, payload, previous_size, timestamp, arrived in tags:
         packet_type = header[0]
