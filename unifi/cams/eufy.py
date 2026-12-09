@@ -152,6 +152,9 @@ class EufyCam(UnifiCamBase):
                 stream["validFpsValues"] = sorted([*stream["validFpsValues"], fps])
         return response
 
+    def _uses_source_recording_clock(self, stream_index):
+        return stream_index in ("video1", "video2", "video3")
+
     def _emits_h265(self, stream_index=""):
         codec = (
             self.args.hi_codec if stream_index in ("", "video1") else self.args.lo_codec
@@ -520,6 +523,9 @@ class QualityStreams:
     def __init__(self, command, *, p2p=None, min_width=0):
         self.command = command
         self.p2p = p2p
+        # P2P timestamps are set on the input packet before FFmpeg copies High
+        # and encodes Low. Give that source timeline a wall time once.
+        self.capture_reference = (p2p[1][1], time.time_ns()) if p2p else None
         self.min_width = min_width
         self.tracks = {}
         self.audio = None
@@ -538,6 +544,10 @@ class QualityStreams:
 
     def urls(self, port):
         return [f"rtsp://127.0.0.1:{port}{path}" for path in ("/high", "/low")]
+
+    def capture_time(self, pts):
+        first_pts, first_ns = self.capture_reference
+        return first_ns + (pts - first_pts) * 1_000_000_000 // CLOCK
 
     def broadcast(self, quality, frame):
         for target, queue in tuple(self.readers):
@@ -601,6 +611,8 @@ class QualityStreams:
                         continue
                     if path is None:
                         continue
+                    if path == "/high" and self.capture_reference is None:
+                        self.capture_reference = pts, time.time_ns()
                     keyframe = packet.is_keyframe
                     video = packet.stream.codec_context
                     units = tuple(
@@ -711,7 +723,7 @@ class QualityStreams:
                 source.close()
                 input_task = asyncio.create_task(write_p2p_nut(*self.p2p, target))
             self.run = asyncio.create_task(self.read_program(process.stdout))
-            server = RtspServer(self.open_feed)
+            server = RtspServer(self.open_feed, self.capture_time)
             try:
                 await server.start(port)
                 yield server.port
@@ -873,14 +885,17 @@ class Feed:
 class RtspServer:
     """RTSP 1.0, TCP interleaving, video/AAC, one PLAY per loopback connection."""
 
-    def __init__(self, open_feed):
+    def __init__(self, open_feed, capture_time=None):
         self.open_feed = open_feed
+        self.capture_time = capture_time
         self.clock_reference = None
         self.cname = secrets.token_hex(12).encode()
         self.connections = set()
         self.server = None
 
     def reference_time(self, pts):
+        if self.capture_time is not None:
+            return self.capture_time(pts)
         if self.clock_reference is None:
             self.clock_reference = pts, time.time_ns()
         first_pts, first_ns = self.clock_reference

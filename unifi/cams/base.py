@@ -1985,6 +1985,9 @@ class UnifiCamBase(metaclass=ABCMeta):
                 prefix = f"-hwaccel qsv -qsv_device {device} "
         return prefix + " ".join(base_args)
 
+    def _uses_source_recording_clock(self, stream_index):
+        return False
+
     async def start_video_stream(
         self, stream_index: str, stream_name: str, destination: tuple[str, int]
     ):
@@ -1998,20 +2001,28 @@ class UnifiCamBase(metaclass=ABCMeta):
             # ffmpeg muxes HEVC into FLV as Enhanced-RTMP hvc1 extended
             # tags, which Protect ingests but cannot decode; hevc_flv
             # rewrites them into UniFi's codec-id-8 framing (see module).
-            hevc_filter = ""
-            if self._emits_h265(stream_index):
-                hevc_filter = f"{sys.executable} -m unifi.hevc_flv | "
-            cmd = (
+            ffmpeg = (
                 "ffmpeg -nostdin -loglevel error -y"
                 f" {self.get_base_ffmpeg_args(stream_index)} -rtsp_transport"
                 f" {self.args.rtsp_transport} -i {shlex.quote(source)}"
                 f" {self.get_extra_ffmpeg_args(stream_index)}"
-                f"{self.get_audio_resync_args(stream_index)} -metadata"
-                f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -m"
-                " unifi.clock_sync"
-                f" {'--write-timestamps' if self._needs_flv_timestamps else ''} | nc"
-                f" {destination[0]} {destination[1]}"
+                f"{self.get_audio_resync_args(stream_index)}"
+                f" -metadata streamName={stream_name}"
             )
+            hevc = self._emits_h265(stream_index)
+            if self._uses_source_recording_clock(stream_index):
+                codec = "hevc" if hevc else "h264"
+                pipeline = (
+                    f"{sys.executable} -u -m unifi.eufy_recording_clock"
+                    f" --video-codec {codec} --ffmpeg-command {shlex.quote(ffmpeg)}"
+                )
+            else:
+                hevc_filter = f"{sys.executable} -m unifi.hevc_flv | " if hevc else ""
+                clock_sync = f"{sys.executable} -m unifi.clock_sync"
+                if self._needs_flv_timestamps:
+                    clock_sync += " --write-timestamps"
+                pipeline = f"{ffmpeg} -f flv - | {hevc_filter}{clock_sync}"
+            cmd = f"{pipeline} | nc {destination[0]} {destination[1]}"
 
             if is_dead:
                 self.logger.warn(f"Previous ffmpeg process for {stream_index} died.")
