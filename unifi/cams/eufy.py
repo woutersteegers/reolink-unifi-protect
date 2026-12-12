@@ -83,6 +83,21 @@ class EufyCam(UnifiCamBase):
         parser.add_argument(
             "--snapshot-url", "-i", help="HTTP endpoint for camera snapshots"
         )
+        parser.add_argument(
+            "--eufy-floodlight-cert",
+            type=Path,
+            help="Enable a paired Protect light with a separate client PEM",
+        )
+        parser.add_argument(
+            "--eufy-floodlight-controller-cert",
+            type=Path,
+            help="Trust this CloudKey localhost certificate only on the light socket",
+        )
+        parser.add_argument(
+            "--eufy-floodlight-click-to-adopt",
+            action="store_true",
+            help="Advertise a new light for adoption and pairing in Protect",
+        )
         parser.set_defaults(rtsp_transport="tcp", lo_width=640, lo_height=360)
 
     @classmethod
@@ -110,7 +125,34 @@ class EufyCam(UnifiCamBase):
             software=args.eufy_software,
         )
 
+        # A feature override can disable the light, but cannot supply missing SDK methods.
+        features = getattr(args, "camera_features", None) or {}
+        allow_spotlight = features.get("flash", True)
+        if features.get("flash"):
+            args.camera_features = {
+                k: v
+                for k, v in features.items()
+                if k not in ("flash", "hasFlash", "flashRange")
+            }
+
+        if (
+            args.eufy_floodlight_click_to_adopt or args.eufy_floodlight_controller_cert
+        ) and not args.eufy_floodlight_cert:
+            raise ValueError("Light enrollment requires --eufy-floodlight-cert")
+        if args.eufy_floodlight_cert and allow_spotlight:
+            from unifi.floodlight import Floodlight
+
+            source.floodlight = Floodlight(
+                args,
+                cert=args.eufy_floodlight_cert,
+                state_dir=args.eufy_state_dir,
+                controller_cert=args.eufy_floodlight_controller_cert,
+                click_to_adopt=args.eufy_floodlight_click_to_adopt,
+            )
+
         def configure_video(codec, fps, sizes):
+            args.eufy_spotlight = getattr(source, "spotlight_writer", None)
+            args.spotlight = allow_spotlight and args.eufy_spotlight is not None
             args.hi_codec = args.lo_codec = "h265" if codec == "hevc" else "h264"
             args.hi_fps = args.lo_fps = fps
             (args.hi_width, args.hi_height), (args.lo_width, args.lo_height) = sizes
@@ -131,6 +173,24 @@ class EufyCam(UnifiCamBase):
 
     async def get_stream_source(self, stream_index: str) -> str:
         return self.args.eufy_sources[stream_index]
+
+    async def change_video_settings(self, options) -> None:
+        seconds = options.get("spotlightDuration")
+        if type(seconds) is int and 5 <= seconds <= 900:
+            self._spotlight_seconds = seconds
+
+    async def spotlight(self, duration_s: int) -> None:
+        writer = self.args.eufy_spotlight
+        if not self.args.spotlight or writer.is_closing():
+            return
+        seconds = (
+            duration_s if duration_s > 0 else getattr(self, "_spotlight_seconds", 15)
+        )
+        try:
+            writer.write(f"spotlight {seconds}\n".encode())
+            await writer.drain()
+        except ConnectionError as error:
+            self.logger.warning("Eufy spotlight request failed: %s", error)
 
     async def get_snapshot(self) -> Path:
         image = self.snapshot_dir / "screen.jpg"
@@ -208,11 +268,61 @@ async def sdk_source(args, *, try_native=True):
             "node",
             str(SDK_SCRIPTS / "adapter.mjs"),
             env=env,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
         )
 
-        async def forward_logs():
+        args.spotlight_writer = None
+
+        light = getattr(args, "floodlight", None)
+        light_task = None
+        pending = {}
+
+        async def set_light(on, duration_ms):
+            key = secrets.token_hex(8)
+            settings = {
+                "requestId": key,
+                "isLedForceOn": on,
+                "ledDuration": duration_ms,
+            }
+            result = pending[key] = asyncio.get_running_loop().create_future()
+            try:
+                async with asyncio.timeout(4):
+                    process.stdin.write(
+                        f"changeLightSettings {json.dumps(settings)}\n".encode()
+                    )
+                    await process.stdin.drain()
+                    return await result
+            except (TimeoutError, ConnectionError):
+                return False
+            finally:
+                pending.pop(key, None)
+
+        async def read_output():
+            nonlocal light_task
+            # SDK login may finish after the native RTSP probe times out.
             async for line in process.stdout:
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    message = None
+                if isinstance(message, dict):
+                    if message.get("event") == "spotlight-ready":
+                        args.spotlight_writer = process.stdin
+                        if light and light_task is None:
+                            light_task = asyncio.create_task(light.run(set_light))
+                    elif light and message.get("event") == "lightEvent":
+                        state = message["body"]["state"]
+                        if state in ("on", "off"):
+                            light.report(state == "on")
+                        continue
+                    elif light and message.get("event") == "lightResult":
+                        result = pending.get(message["requestId"])
+                        if result and not result.done():
+                            result.set_result(message["ok"])
+                        continue
+                    elif message.get("event") == "adapter-listening":
+                        return message
                 print(
                     line.decode(errors="replace").rstrip(), file=sys.stderr, flush=True
                 )
@@ -221,19 +331,16 @@ async def sdk_source(args, *, try_native=True):
         native = None
         try:
             async with asyncio.timeout(10):
-                while line := await process.stdout.readline():
-                    message = json.loads(line)
-                    if message.get("event") == "adapter-listening":
-                        native = message.get("rtspUrl")
-                        print(
-                            f"Eufy health and JPEG at http://127.0.0.1:{message['port']}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        break
-                else:
+                message = await read_output()
+                if message is None:
                     raise OSError("Eufy SDK adaptor closed before startup")
-            logs = asyncio.create_task(forward_logs())
+                native = message.get("rtspUrl")
+                print(
+                    f"Eufy health and JPEG at http://127.0.0.1:{message['port']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            logs = asyncio.create_task(read_output())
             if (
                 try_native
                 and isinstance(native, str)
@@ -243,6 +350,10 @@ async def sdk_source(args, *, try_native=True):
                 return
             yield media_socket, False
         finally:
+            light = None
+            if light_task:
+                light_task.cancel()
+                await asyncio.gather(light_task, return_exceptions=True)
             if process.returncode is None:
                 process.terminate()
                 try:

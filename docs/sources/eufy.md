@@ -60,3 +60,26 @@ clock so separate clients can correlate the capture time of a frame.
 `--eufy-port` selects the loopback health and snapshot port. Set
 `--eufy-rtsp-port PORT` to keep the `/high` and `/low` URLs stable across
 proxy restarts.
+
+## Spotlight and paired floodlight
+
+When the SDK exposes both `light.on()` and `light.off()`, the input advertises
+the camera's timed spotlight action. Manual live-view control also requires
+the proxy's virtual floodlight support (`unifi.floodlight`). The camera and
+virtual light share one SDK connection, write queue and timer. A manual ON
+cancels a timed shutoff. The input reports app-side changes to Protect
+when the SDK supplies the state.
+
+For manual control in live view, set the global `--ip` to a reachable local
+IPv4 address and keep the camera's existing credentials. Add these options
+after the `eufy` subcommand.
+
+```sh
+--eufy-floodlight-cert /path/to/light.pem --eufy-floodlight-click-to-adopt
+```
+
+Use a dedicated certificate and key for the light. For a self-signed CloudKey
+device endpoint, add `--eufy-floodlight-controller-cert /path/to/controller.crt`
+with the verified controller certificate. Adopt the new light in Protect and
+pair it with the camera. Keep the flags, light PEM and `--eufy-state-dir`
+across restarts. Omitting the light options leaves timed camera actions enabled.

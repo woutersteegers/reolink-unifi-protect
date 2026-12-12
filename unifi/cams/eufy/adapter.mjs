@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { createServer as createMediaServer } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
 export const TICKS_PER_MS = 90;
@@ -140,6 +141,7 @@ async function runAdapter() {
       lastKeyframeAgeSeconds: m.lastKeyframe === undefined ? null : Number(((now - m.lastKeyframe) / 1000).toFixed(3)),
     }]));
     return { listening: true, nodePid: process.pid, sourceId, sourceActive: Boolean(source),
+      spotlight: Boolean(spotlight), lightOn: light?.isOn,
       opening: Boolean(opening), loggedIn, readers: readers.size, deliveryBufferMs: pacer?.bufferMs,
       outputs: [...readers].map((r) => ({ id: r.id, kind: r.kind, bytes: r.bytes,
         queuedBytes: r.socket.writableLength, started: r.started })), ...media };
@@ -162,6 +164,13 @@ async function runAdapter() {
   let openingAt;
   let loggedIn = false;
   let deviceReady;
+  let light;
+  let spotlight;
+  let lastLightState;
+  let lightTimer;
+  let lightWrites = Promise.resolve();
+  let lightRequested = false;
+  let shuttingDown = false;
   let snapshotInFlight;
   let idleTimer;
   let lastUsableVideoAt;
@@ -185,7 +194,9 @@ async function runAdapter() {
       // instance also replaces a P2P session that no longer delivers video.
       console.error(JSON.stringify({ event: "source-watchdog", starting: Boolean(starting),
         noKeyframe: Boolean(noKeyframe), stalled: Boolean(stalled), health: health() }));
-      process.exit(1);
+      if (!lightRequested) process.exit(1);
+      setTimeout(() => process.exit(1), 5000).unref();
+      void shutdown().finally(() => process.exit(1));
     }
   }, 1_000);
   watchdog.unref();
@@ -280,7 +291,74 @@ async function runAdapter() {
       if (result.status !== LoginStatus.Ok) throw new Error("Eufy session needs authentication");
       loggedIn = true;
     }
-    return client.getDevice(cameraId);
+    const device = await client.getDevice(cameraId);
+    light = device.light?.();
+    if (!shuttingDown && typeof light?.on === "function" && typeof light?.off === "function") {
+      client.on("propertyChanged", reportLight);
+      spotlight = createInterface({ input: process.stdin });
+      spotlight.on("line", (line) => {
+        // Local IPC for a paired light. Protect also sends mode-only settings.
+        if (line.startsWith("changeLightSettings ")) {
+          let settings;
+          try { settings = JSON.parse(line.slice("changeLightSettings ".length)); }
+          catch { return; }
+          const { isLedForceOn, ledDuration = 0 } = settings ?? {};
+          if (typeof isLedForceOn === "boolean" && Number.isSafeInteger(ledDuration)
+              && ledDuration >= 0 && ledDuration <= 2 ** 31 - 1) {
+            requestLight(isLedForceOn, ledDuration).then((result) => {
+              if (settings.requestId) log("lightResult", { requestId: settings.requestId, ok: result !== false });
+            });
+          }
+          return;
+        }
+        const match = /^spotlight (\d+)$/.exec(line);
+        const seconds = Number(match?.[1]);
+        if (seconds > 0 && seconds * 1000 <= 2 ** 31 - 1) requestLight(true, seconds * 1000);
+      });
+      spotlight.on("close", shutdown);
+      log("spotlight-ready");
+      reportLight();
+    }
+    return device;
+  }
+
+  function reportLight() {
+    const state = light.isOn;
+    if (typeof state !== "boolean" || state === lastLightState) return;
+    if (!state) {
+      // An app-side OFF ends our timer, even if the app turns the light back on.
+      clearTimeout(lightTimer);
+      lightRequested = false;
+    }
+    lastLightState = state;
+    log("lightEvent", { body: { state: state ? "on" : "off" } });
+  }
+
+  // Serialize writes so a slow OFF can never overtake a later ON. A repeated
+  // Protect request renews the timer without cycling the light.
+  function requestLight(on, durationMs = 0, retry = true) {
+    lightWrites = lightWrites.then(async () => {
+      clearTimeout(lightTimer);
+      if (!on || shuttingDown) {
+        // Explicit OFF also applies to a light switched on in the Eufy app.
+        if (lightRequested || !shuttingDown) await light.off();
+        lightRequested = false;
+        if (light) reportLight();
+        return;
+      }
+      if (!lightRequested || light.isOn === false) {
+        lightRequested = true;
+        await light.on();
+      }
+      reportLight();
+      // Paired lights use milliseconds. Zero means hold until switched off.
+      if (!shuttingDown && lightRequested && durationMs) lightTimer = setTimeout(() => requestLight(false), durationMs);
+    }).catch((error) => {
+      log("spotlight-failed", { error: errorDetails(error) });
+      if (!shuttingDown && retry) lightTimer = setTimeout(() => requestLight(false, 0, false), 1000);
+      return false;
+    });
+    return lightWrites;
   }
 
   function getDevice() {
@@ -298,8 +376,9 @@ async function runAdapter() {
   }
 
   async function getNativeRtspUrl() {
+    const device = await getDevice();
     if (process.env.EUFY_TRY_NATIVE_RTSP === "0") return;
-    const rtsp = (await getDevice()).rtsp?.();
+    const rtsp = device.rtsp?.();
     if (rtsp?.published !== true) return;
     // The SDK's active URL lookup can enable publishing. Only use it for a
     // stream the device already reports as published.
@@ -404,8 +483,13 @@ async function runAdapter() {
 
 
   async function shutdown() {
-    log("shutdown-start", { health: health() });
+    if (shuttingDown) return;
+    shuttingDown = true;
     clearInterval(watchdog);
+    spotlight?.close();
+    await requestLight(false);
+    client.off("propertyChanged", reportLight);
+    log("shutdown-start", { health: health() });
     server.close();
     mediaServer.close();
     closeReaders();
