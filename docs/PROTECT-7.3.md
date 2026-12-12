@@ -120,3 +120,33 @@ number: Protect treats a version above its catalog as invalid ("Force updating .
 version requirement"), pushes an `UpdateFirmwareRequest` on every connect, the proxy declines it and
 reconnects, and the camera flaps about every 11 seconds. The notice returns when Ubiquiti ships a newer
 release for that platform. Cameras that declare no model (`--sysid`) have no catalog entry and show none.
+
+## Virtual Protect floodlight
+
+Protect can display a manual light control in live view when a separate
+UP FloodLight is adopted and paired with the camera. A camera input with a
+writable light can start this optional device using `unifi.floodlight.Floodlight`.
+The camera's timed spotlight action works independently.
+
+Pass the proxy arguments plus `cert` (a dedicated client PEM), `state_dir`
+(a writable persistent directory) and `click_to_adopt=True`. The certificate
+determines the light's MAC. Keep the PEM and state directory across restarts.
+For a CloudKey with a self-signed device certificate on port 7442, supply
+its independently verified public PEM as `controller_cert` to pin it.
+
+Run `light.run(set_light)` as a task while the input is available. The async
+callback receives `(on, duration_ms)` and returns whether the operation
+succeeded. Zero means no automatic shutoff. The input owns timing and should
+call `light.report(on)` with the initial state and every confirmed change,
+including local changes. Cancel and await the task when the input stops.
+
+During adoption, allow discovery on UDP 10001 and HTTPS on TCP 8080 from
+the configured controller at the proxy's local IPv4 address. Select **Adopt**
+in Protect and choose the paired camera there. After the first successful
+handshake, the proxy discards the token and creates an empty
+`floodlight-<MAC>.adopted` marker. Subsequent connections use the certificate.
+
+The light reports virtual firmware 1.13.6 by default. When Protect requests
+a newer three-part version, the proxy saves it to `floodlight-<MAC>.version`,
+acknowledges the update and reconnects the light. It never downloads firmware
+or flashes hardware. PIR, brightness and device administration are unsupported.

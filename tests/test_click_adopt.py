@@ -13,7 +13,7 @@ from unifi import click_adopt
 @pytest.mark.asyncio
 async def test_saved_token_skips_discovery(tmp_path):
     path = tmp_path / "token"
-    click_adopt.save_token(path, "existing-token")
+    click_adopt.save_private_text(path, "existing-token")
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert (
         await click_adopt.wait_for_token(SimpleNamespace(click_to_adopt=path), Mock())
