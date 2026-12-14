@@ -2007,7 +2007,7 @@ class UnifiCamBase(metaclass=ABCMeta):
                 f" {self.args.rtsp_transport} -i {shlex.quote(source)}"
                 f" {self.get_extra_ffmpeg_args(stream_index)}"
                 f"{self.get_audio_resync_args(stream_index)} -metadata"
-                f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -m"
+                f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -u -m"
                 " unifi.clock_sync"
                 f" {'--write-timestamps' if self._needs_flv_timestamps else ''} | nc"
                 f" {destination[0]} {destination[1]}"
