@@ -162,6 +162,14 @@ detection zone and enable the detection types you want.
 change any of those flags later, remove the camera in Protect, put a fresh
 adoption token in `.env`, and `docker compose up -d --force-recreate`.
 
+### Protect source address
+
+On a host with multiple addresses, set `--ip CAMERA_IP --bind-source`
+before the camera subcommand to use the camera address for the outgoing
+Protect WebSocket and FLV video connections. Assign that address to the
+proxy host before starting the service. Without `--bind-source`, the
+operating system chooses the source address for each connection.
+
 ## Notable flags added here
 
 The full, generated list is in [docs/FLAGS.md](docs/FLAGS.md); the main ones are below.
