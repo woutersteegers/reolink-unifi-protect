@@ -115,6 +115,8 @@ async def listen(args, logger, *, light):
     response = announcement(args, address, light=light)
     token_ready = loop.create_future()
     accepted = False
+    authorized = getattr(args, "recovery_authorized", None)
+    ready = getattr(args, "recovery_ready", None)
 
     @web.middleware
     async def controller_only(request, handler):
@@ -137,6 +139,8 @@ async def listen(args, logger, *, light):
 
     async def manage(request):
         nonlocal accepted
+        if authorized is not None and not authorized.is_set():
+            raise web.HTTPForbidden()
         try:
             body = await request.json()
             if not light:
@@ -210,6 +214,8 @@ async def listen(args, logger, *, light):
                 sock=listener,
             )
             logger.info("Waiting for Protect at %s to adopt %s", controller, args.name)
+            if ready is not None:
+                ready.set()
             return await token_ready
     finally:
         if transport is not None:

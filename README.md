@@ -186,6 +186,9 @@ already have, or use `--click-to-adopt` to wait for Protect and save the
 issued token. A valid saved token lets the proxy connect directly on
 subsequent starts.
 
+For an adopted proxy with a short-lived certificate, see
+[In-place certificate recovery](docs/CERTIFICATE-RECOVERY.md).
+
 ## Notable flags added here
 
 The full, generated list is in [docs/FLAGS.md](docs/FLAGS.md); the main ones are below.

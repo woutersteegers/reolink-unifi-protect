@@ -20,6 +20,7 @@ from unifi.cams import (
     ReolinkNVRCam,
     RTSPCam,
 )
+from unifi.certificate_recovery import recover_certificate
 from unifi.click_adopt import wait_for_token
 from unifi.core import Core
 from unifi.version import __version__
@@ -58,6 +59,12 @@ def parse_args():
         type=Path,
         metavar="TOKEN_FILE",
         help="Wait for Adopt in Protect and save the issued token to this private file",
+    )
+    adoption.add_argument(
+        "--recover-certificate",
+        type=Path,
+        metavar="NEW_DIRECTORY",
+        help="Interactively recover an adopted camera with a replacement certificate",
     )
     parser.add_argument("--mac", "-m", default="AABBCCDDEEFF", help="MAC address")
     parser.add_argument(
@@ -181,6 +188,14 @@ async def run():
 
     for logger in [core_logger, class_logger]:
         coloredlogs.install(level=level, logger=logger)
+
+    if args.recover_certificate is not None:
+        try:
+            await recover_certificate(args, core_logger)
+        except (OSError, ValueError, EOFError) as exc:
+            core_logger.error("Certificate recovery did not complete: %s", exc)
+            sys.exit(1)
+        return
 
     # Preflight checks
     for binary in ["ffmpeg", "nc"]:
