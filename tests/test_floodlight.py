@@ -3,16 +3,19 @@
 import asyncio
 import socket
 import ssl
+import stat
 import struct
 import subprocess
+from ipaddress import IPv4Address
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
 import websockets
+from cryptography import x509
 
-from unifi import click_adopt, floodlight
+from unifi import click_adopt, device_certificate, floodlight
 
 
 async def adopt_light(mac, cert):
@@ -91,11 +94,8 @@ async def test_floodlight(
         path.write_bytes(path.read_bytes() + key.read_bytes())
         return path
 
-    server, camera_cert, cert = map(identity, ("controller", "camera", "light"))
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(server)
-    tls.load_verify_locations(cafile=str(cert))
-    tls.verify_mode = ssl.CERT_REQUIRED
+    server, camera_cert = map(identity, ("controller", "camera"))
+    cert = tmp_path / "light.pem"
 
     args = SimpleNamespace(
         host="127.0.0.1",
@@ -117,6 +117,20 @@ async def test_floodlight(
     with pytest.raises(ValueError, match="own certificate"):
         floodlight.Floodlight(args, cert=camera_cert, state_dir=tmp_path)
     light = create()
+    generated_pem = cert.read_bytes()
+    device_cert = x509.load_pem_x509_certificates(generated_pem)[0]
+    assert device_cert.not_valid_before_utc == device_certificate.NOT_BEFORE
+    assert device_cert.not_valid_after_utc == device_certificate.NOT_AFTER
+    san = device_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    assert san.value.get_values_for_type(x509.IPAddress) == [IPv4Address(args.ip)]
+    assert stat.S_IMODE(cert.stat().st_mode) == 0o600
+    assert create().mac == light.mac
+    assert cert.read_bytes() == generated_pem
+
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(server)
+    tls.load_verify_locations(cafile=str(cert))
+    tls.verify_mode = ssl.CERT_REQUIRED
     writes = []
 
     async def set_light(on, duration):

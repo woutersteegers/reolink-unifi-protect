@@ -3,6 +3,7 @@ amcrest
 asyncio-mqtt
 backoff
 coloredlogs
+cryptography>=42
 flvlib3@https://github.com/zkonge/flvlib3/archive/master.zip
 hikvisionapi>=0.3.2
 semver

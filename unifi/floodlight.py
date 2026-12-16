@@ -10,6 +10,7 @@ import struct
 import time
 import uuid
 import zlib
+from ipaddress import IPv4Address
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -17,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import websockets
 
 from unifi import click_adopt
+from unifi.device_certificate import create_if_missing
 
 LOG = logging.getLogger("Core.floodlight")
 MODEL = "UFP-SFL"
@@ -113,6 +115,13 @@ class Floodlight:
         self, args, *, cert, state_dir, controller_cert=None, click_to_adopt=False
     ):
         self.host = args.host
+        cert = Path(cert)
+        if cert.resolve() == Path(args.cert).resolve():
+            raise ValueError("The floodlight requires its own certificate and MAC")
+        if click_to_adopt:
+            create_if_missing(
+                cert, IPv4Address(args.ip), common_name="Protect Floodlight Proxy"
+            )
         self.fingerprint = fingerprint(cert)
         self.mac = "02" + self.fingerprint[:10].upper()
         camera_mac = args.mac.replace(":", "").upper()

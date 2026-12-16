@@ -128,9 +128,13 @@ UP FloodLight is adopted and paired with the camera. A camera input with a
 writable light can start this optional device using `unifi.floodlight.Floodlight`.
 The camera's timed spotlight action works independently.
 
-Pass the proxy arguments plus `cert` (a dedicated client PEM), `state_dir`
-(a writable persistent directory) and `click_to_adopt=True`. The certificate
-determines the light's MAC. Keep the PEM and state directory across restarts.
+Pass the proxy arguments plus `cert` (a dedicated client PEM path),
+`state_dir` (a writable persistent directory) and `click_to_adopt=True`.
+If the PEM is absent, the proxy generates it in the existing writable parent
+directory with the listener IP in its SAN and a validity window from
+January 1, 2000 through December 7, 2099 UTC. A supplied PEM is reused.
+The certificate determines the light's MAC. Keep the PEM and state directory
+across restarts.
 For a CloudKey with a self-signed device certificate on port 7442, supply
 its independently verified public PEM as `controller_cert` to pin it.
 
