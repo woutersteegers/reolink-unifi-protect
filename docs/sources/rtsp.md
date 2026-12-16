@@ -101,3 +101,9 @@ The fetch runs in the background and is limited to one second and 4 MiB.
 If the referenced JPEG is missing or invalid, the detection still reaches
 Protect. Reports without a frame reference continue to use camera snapshots.
 The frame reference identifies the image independently of the box timestamp.
+
+## Recording output buffering
+
+The recording pipeline runs its FLV clock helper with unbuffered Python
+output. The helper forwards rewritten tags as it produces them. FFmpeg's
+input options and the recording timestamp calculations are unchanged.

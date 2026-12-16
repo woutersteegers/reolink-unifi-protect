@@ -2024,7 +2024,7 @@ class UnifiCamBase(CameraAiSidecar, metaclass=ABCMeta):
                 f" {output_args}{self.get_audio_resync_args(stream_index)}"
                 f" -metadata streamName={stream_name}"
             )
-            clock_sync = f"{sys.executable} -m unifi.clock_sync"
+            clock_sync = f"{sys.executable} -u -m unifi.clock_sync"
             if self._needs_flv_timestamps:
                 clock_sync += " --write-timestamps"
             hevc = self._emits_h265(stream_index)
@@ -2052,7 +2052,12 @@ class UnifiCamBase(CameraAiSidecar, metaclass=ABCMeta):
                         f"{clock_sync} --recording-timing-port {port}"
                         f" --video-codec {codec} --ffmpeg-command {shlex.quote(ffmpeg)}"
                     )
-            cmd = f"{pipeline} | nc {destination[0]} {destination[1]}"
+            bind_args = (
+                f" -s {shlex.quote(self.args.ip)}"
+                if getattr(self.args, "bind_source", False)
+                else ""
+            )
+            cmd = f"{pipeline} | nc{bind_args} {destination[0]} {destination[1]}"
 
             if is_dead:
                 self.logger.warn(f"Previous ffmpeg process for {stream_index} died.")
