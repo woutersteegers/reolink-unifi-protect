@@ -175,8 +175,14 @@ operating system chooses the source address for each connection.
 For a native camera profile, pass `--click-to-adopt /path/to/token` before the
 camera subcommand in place of `--token`. Supply a stable, unique `--mac`,
 a locally assigned IPv4 address in `--ip`, and the native model's
-`--sysid` and `--platform`. Keep that MAC and the same `--cert` on restart.
-The token directory must already exist and be writable by the proxy.
+`--sysid` and `--platform`. Point `--cert` at a persistent PEM path. If
+both the PEM and saved token are absent, the proxy creates a private
+key and a self-signed certificate with the listener IP in its SAN. The
+certificate uses the validity window observed on native cameras,
+January 1, 2000 through December 7, 2099 UTC. An existing PEM is reused.
+Keep the MAC, PEM and token together on restarts. The PEM and token
+directories must already exist and be writable by the proxy when creating
+credentials.
 
 For initial adoption, allow Protect's UDP discovery probes on port 10001
 and HTTPS on TCP port 443 at the proxy's camera address. Restrict that
