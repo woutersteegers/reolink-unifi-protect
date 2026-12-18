@@ -35,6 +35,8 @@ services:
       - LIBVA_DRIVER_NAME=iHD
     volumes:
       - ./client.pem:/client.pem:ro
+      # Small persistent state (the firmware version adopted from Protect).
+      - ./state:/state
       # Scratch space (motion snapshots, per-object crops) on a bounded
       # tmpfs: the app now cleans up after itself, but a regression must
       # never again fill the host's docker.img, and a restart wipes it.
@@ -80,10 +82,12 @@ services:
       # for sav837gw: https://fw-update.ui.com/api/firmware-latest?filter=eq~~platform~~sav837gw&filter=eq~~product~~uvc
       # fw-build is still 5.4.122's: newer headers are obfuscated, so the
       # real build string is unknown. A pushed newer release is adopted
-      # in memory (process_upgrade) until the next restart; bump this
-      # to stop the nightly push.
+      # (process_upgrade) and remembered in --fw-state-file, so it
+      # survives restarts and this value only has to be a floor.
       - --fw-version
       - "5.5.45"
+      - --fw-state-file
+      - /state/fw-version
       - --fw-build
       - "92ebf37.260724.1639"
       - rtsp

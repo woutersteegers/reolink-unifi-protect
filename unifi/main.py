@@ -12,6 +12,7 @@ import coloredlogs
 # Python 3.12+; uiprotect is the maintained drop-in (same ProtectApiClient).
 from uiprotect import ProtectApiClient
 
+from unifi import fw_state
 from unifi.cams import (
     DahuaCam,
     FrigateCam,
@@ -120,6 +121,16 @@ def parse_args():
         default="UVC.S2L.v4.23.8.67.0eba6e3.200526.1046",
         help="Firmware version to initiate connection with",
     )
+    parser.add_argument(
+        "--fw-state-file",
+        type=Path,
+        metavar="FILE",
+        help=(
+            "Remember the firmware version adopted from a Protect update push"
+            " in this file, and start with it when it is newer than"
+            " --fw-version (the directory must exist and be writable)"
+        ),
+    )
     # House: Protect >=3.0 stopped copying `model` from the hello into the
     # camera record; model recognition keys on the numeric sysid (+ platform,
     # firmwareBuild, and the hex `camera-model` WSS header). When --sysid is
@@ -192,6 +203,8 @@ async def run():
         if which(binary) is None:
             logger.error(f"{binary} is not installed")
             sys.exit(1)
+
+    args.fw_version = fw_state.newest(args.fw_version, args.fw_state_file, core_logger)
 
     if args.click_to_adopt is not None:
         try:
