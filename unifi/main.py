@@ -47,7 +47,7 @@ def parse_args():
         "-c",
         required=True,
         default="client.pem",
-        help="Client certificate path",
+        help="Client PEM path (created on first click-to-adopt when missing)",
     )
     adoption = parser.add_mutually_exclusive_group()
     adoption.add_argument(

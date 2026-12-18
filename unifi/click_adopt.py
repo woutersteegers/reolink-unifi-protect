@@ -13,6 +13,8 @@ from pathlib import Path
 
 from aiohttp import web
 
+from unifi.device_certificate import create_if_missing
+
 DISCOVERY_PORT = 10001
 DISCOVERY_GROUP = "233.89.188.1"
 DISCOVERY_PROBE = b"\x01\x00\x00\x00"
@@ -162,6 +164,7 @@ async def wait_for_token(args, logger) -> str:
         ]
     )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    create_if_missing(Path(args.cert), address, common_name="Protect Camera Proxy")
     tls.load_cert_chain(args.cert)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
