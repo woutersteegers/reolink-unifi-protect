@@ -6,6 +6,7 @@ venv
 client.pem
 .env
 deploy/.env
+deploy/state/
 run/
 MANIFEST
 MANIFEST.in

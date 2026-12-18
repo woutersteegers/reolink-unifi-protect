@@ -224,6 +224,7 @@ The full, generated list is in [docs/FLAGS.md](docs/FLAGS.md); the main ones are
 | `--reolink-isp` | Write Protect's image settings (brightness, contrast, WDR, ...) to the camera when they change |
 | `--reolink-reboot` | Reboot the Reolink camera when Protect's restart camera is used |
 | `--reolink-scheme http` | For cameras with HTTPS turned off: the image-settings, spotlight, PTZ, reboot and snapshot calls use plain HTTP |
+| `--fw-state-file FILE` | Remembers the firmware version adopted from a Protect update push, so a restart does not fall back to `--fw-version` and make Protect offer the same update again (top-level flag, before `rtsp`) |
 | `--reolink-snapshot` | Snapshots through a token login (password in the request body) instead of `--snapshot-url`, whose `password=` query parameter fails on recent firmware when the password has special characters |
 
 ## Doorbells, push events and two-way audio
