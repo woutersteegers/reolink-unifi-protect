@@ -55,7 +55,9 @@ def test_legacy_long_versions_compare_on_their_numbers(tmp_path):
     assert fw_state.newest(LEGACY, path, LOG) == newer
 
 
-@pytest.mark.parametrize("junk", ["", "\n", "not a version", "5.6.29\x00\x07", "9" * 200])
+@pytest.mark.parametrize(
+    "junk", ["", "\n", "not a version", "5.6.29\x00\x07", "9" * 200]
+)
 def test_junk_in_the_state_file_is_ignored(tmp_path, junk):
     path = tmp_path / "fw"
     path.write_text(junk)
