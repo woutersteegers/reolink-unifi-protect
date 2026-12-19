@@ -1,4 +1,4 @@
-"""Discovery and controller-initiated adoption for a native camera proxy."""
+"""Discovery and controller-initiated adoption for camera and floodlight proxies."""
 
 import asyncio
 import ipaddress
@@ -19,6 +19,7 @@ DISCOVERY_PORT = 10001
 DISCOVERY_GROUP = "233.89.188.1"
 DISCOVERY_PROBE = b"\x01\x00\x00\x00"
 MANAGEMENT_PORT = 443
+LIGHT_PORT = 8080
 
 
 def read_token(path: Path) -> str | None:
@@ -36,11 +37,11 @@ def read_token(path: Path) -> str | None:
     return token
 
 
-def save_token(path: Path, token: str) -> None:
+def save_private_text(path: Path, value: str) -> None:
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
         temporary = Path(handle.name)
         try:
-            handle.write(token + "\n")
+            handle.write(value + "\n")
             handle.flush()
             os.fsync(handle.fileno())
             temporary.replace(path)
@@ -48,13 +49,20 @@ def save_token(path: Path, token: str) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def announcement(args, address: ipaddress.IPv4Address) -> bytes:
+def announcement(args, address: ipaddress.IPv4Address, *, light=False) -> bytes:
     mac = bytes.fromhex(args.mac.replace(":", ""))
-    sysid = int(args.sysid, 0)
     if len(mac) != 6 or mac[0] & 1 or not any(mac) or mac.hex() == "aabbccddeeff":
-        raise ValueError("Click-to-adopt requires a stable unicast camera MAC")
-    if not 0 < sysid < 65536:
-        raise ValueError("Click-to-adopt requires a recognized 16-bit camera system ID")
+        raise ValueError("Click-to-adopt requires a stable unicast MAC")
+    if light:
+        # Protect resolves the light by SKU. A camera system ID takes precedence.
+        identity = ((21, args.model.encode()), (63, b"\x01"))
+    else:
+        sysid = int(args.sysid, 0)
+        if not 0 < sysid < 65536:
+            raise ValueError(
+                "Click-to-adopt requires a recognized 16-bit camera system ID"
+            )
+        identity = ((16, struct.pack("<H", sysid)),)
 
     fields = (
         (1, mac),
@@ -63,8 +71,8 @@ def announcement(args, address: ipaddress.IPv4Address) -> bytes:
         (3, args.fw_version.encode()),
         (11, args.name.encode()),
         (12, args.platform.encode()),
-        (15, struct.pack("!HH", 1, MANAGEMENT_PORT)),
-        (16, struct.pack("<H", sysid)),
+        (15, struct.pack("!HH", 1, LIGHT_PORT if light else MANAGEMENT_PORT)),
+        *identity,
         (20, args.model.encode()),
         (23, b"\x01"),
     )
@@ -95,6 +103,10 @@ async def wait_for_token(args, logger) -> str:
         raise ValueError(
             "Click-to-adopt requires --sysid and --platform for native discovery"
         )
+    return await listen(args, logger, light=False)
+
+
+async def listen(args, logger, *, light):
     address = ipaddress.IPv4Address(args.ip)
     local = str(address)
     loop = asyncio.get_running_loop()
@@ -102,7 +114,7 @@ async def wait_for_token(args, logger) -> str:
         args.host, None, family=socket.AF_INET, type=socket.SOCK_STREAM
     )
     controller = results[0][4][0]
-    response = announcement(args, address)
+    response = announcement(args, address, light=light)
     token_ready = loop.create_future()
     accepted = False
 
@@ -128,9 +140,13 @@ async def wait_for_token(args, logger) -> str:
     async def manage(request):
         nonlocal accepted
         try:
-            mgmt = (await request.json())["mgmt"]
-            token = mgmt["token"]
-            if mgmt["protocol"] != "wss" or not isinstance(token, str):
+            body = await request.json()
+            if not light:
+                body = body["mgmt"]
+                if body["protocol"] != "wss":
+                    raise ValueError
+            token = body["token"]
+            if not isinstance(token, str):
                 raise ValueError
             if (
                 not 0 < len(token) <= 4096
@@ -144,7 +160,8 @@ async def wait_for_token(args, logger) -> str:
             raise web.HTTPBadRequest() from None
         if accepted:
             raise web.HTTPConflict()
-        save_token(path, token)
+        if not light:
+            save_private_text(args.click_to_adopt, token)
         accepted = True
         reply = web.json_response({})
         try:
@@ -156,13 +173,20 @@ async def wait_for_token(args, logger) -> str:
         return reply
 
     app = web.Application(client_max_size=8192, middlewares=[controller_only])
-    app.add_routes(
-        [
-            web.post("/api/1.2/login", login),
-            web.get("/api/1.2/status", status),
-            web.post("/api/1.2/manage", manage),
-        ]
-    )
+    if light:
+
+        async def info(request):
+            return web.json_response({"version": args.fw_version, "adopted": False})
+
+        app.add_routes([web.post("/api/info", info), web.post("/api/adopt", manage)])
+    else:
+        app.add_routes(
+            [
+                web.post("/api/1.2/login", login),
+                web.get("/api/1.2/status", status),
+                web.post("/api/1.2/manage", manage),
+            ]
+        )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     create_if_missing(Path(args.cert), address, common_name="Protect Camera Proxy")
     tls.load_cert_chain(args.cert)
@@ -170,7 +194,8 @@ async def wait_for_token(args, logger) -> str:
     await runner.setup()
     transport = None
     try:
-        await web.TCPSite(runner, local, MANAGEMENT_PORT, ssl_context=tls).start()
+        port = LIGHT_PORT if light else MANAGEMENT_PORT
+        await web.TCPSite(runner, local, port, ssl_context=tls).start()
         with (
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener,
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender,

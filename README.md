@@ -188,6 +188,10 @@ operating system chooses the source address for each connection.
 
 ### Click to Adopt
 
+Inputs with a writable light can also offer a
+[separately adopted floodlight](docs/PROTECT-7.3.md#virtual-protect-floodlight)
+for Protect's manual live-view control.
+
 For a native camera profile, pass `--click-to-adopt /path/to/token` before the
 camera subcommand in place of `--token`. Supply a stable, unique `--mac`,
 a locally assigned IPv4 address in `--ip`, and the native model's
