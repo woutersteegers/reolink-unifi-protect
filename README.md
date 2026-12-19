@@ -172,6 +172,10 @@ operating system chooses the source address for each connection.
 
 ### Click to Adopt
 
+Inputs with a writable light can also offer a
+[separately adopted floodlight](docs/PROTECT-7.3.md#virtual-protect-floodlight)
+for Protect's manual live-view control.
+
 For a native camera profile, pass `--click-to-adopt /path/to/token` before the
 camera subcommand in place of `--token`. Supply a stable, unique `--mac`,
 a locally assigned IPv4 address in `--ip`, and the native model's
@@ -195,6 +199,9 @@ Choose one adoption mode per camera. Use `--token` to supply a token you
 already have, or use `--click-to-adopt` to wait for Protect and save the
 issued token. A valid saved token lets the proxy connect directly on
 subsequent starts.
+
+For an adopted proxy with a short-lived certificate, see
+[In-place certificate recovery](docs/CERTIFICATE-RECOVERY.md).
 
 ## Notable flags added here
 
