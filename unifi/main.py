@@ -13,6 +13,7 @@ import coloredlogs
 from uiprotect import ProtectApiClient
 
 from unifi import fw_state
+from unifi.camera_features import parse_camera_features
 from unifi.cams import (
     DahuaCam,
     FrigateCam,
@@ -43,6 +44,12 @@ def parse_args():
     parser.add_argument("--host", "-H", required=True, help="NVR ip address and port")
     parser.add_argument("--nvr-username", required=False, help="NVR username")
     parser.add_argument("--nvr-password", required=False, help="NVR password")
+    parser.add_argument(
+        "--camera-features",
+        type=parse_camera_features,
+        metavar="JSON",
+        help="Override camera hardware capabilities advertised to Protect",
+    )
     parser.add_argument(
         "--cert",
         "-c",

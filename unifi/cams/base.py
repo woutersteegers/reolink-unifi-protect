@@ -507,6 +507,11 @@ class UnifiCamBase(metaclass=ABCMeta):
             flags["flashRange"] = 10
         return flags
 
+    async def get_advertised_feature_flags(self) -> dict[str, Any]:
+        flags = await self.get_feature_flags()
+        flags.update(getattr(self.args, "camera_features", None) or {})
+        return flags
+
     async def _protect_login(self, session: "aiohttp.ClientSession") -> Optional[str]:
         base = f"https://{self.args.host}"
         async with session.post(
@@ -983,7 +988,7 @@ class UnifiCamBase(metaclass=ABCMeta):
             "totalLoad": 0.5474,
             "upgradeTimeoutSec": 150,
             "uptime": int(self.get_uptime()),
-            "features": await self.get_feature_flags(),
+            "features": await self.get_advertised_feature_flags(),
         }
         if getattr(self.args, "sysid", None):
             # Full identity block: Protect >=3.0 no longer copies `model`
@@ -1022,7 +1027,7 @@ class UnifiCamBase(metaclass=ABCMeta):
             msg["messageId"],
             {
                 "authToken": self.args.token,
-                "features": await self.get_feature_flags(),
+                "features": await self.get_advertised_feature_flags(),
             },
         )
 

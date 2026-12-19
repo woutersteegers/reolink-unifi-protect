@@ -162,6 +162,22 @@ detection zone and enable the detection types you want.
 change any of those flags later, remove the camera in Protect, put a fresh
 adoption token in `.env`, and `docker compose up -d --force-recreate`.
 
+### Camera capabilities
+
+Use `--camera-features JSON` before the camera subcommand to override the
+hardware capabilities advertised during the Protect handshake. Omitted fields
+use the camera adapter's defaults. For example, a camera without orientation
+or shutter controls can supply:
+
+```json
+{"horizontalFlip": false, "verticalFlip": false, "accelerometer": false, "shutterModes": []}
+```
+
+Other supported boolean fields are `microphone`, `speaker`, `hdr`, `wdr`,
+`hallwayMode`, `infrared`, `privacyMask`, `ptz`, `spotlight`, and `doorbell`.
+Overrides describe the camera to Protect and do not implement the controls.
+Protect may keep displaying controls mandated by its camera profile.
+
 ### Protect source address
 
 On a host with multiple addresses, set `--ip CAMERA_IP --bind-source`
