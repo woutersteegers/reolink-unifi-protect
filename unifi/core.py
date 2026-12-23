@@ -18,7 +18,7 @@ class Core(object):
         self.args = args
         self.logger = logger
         self.cam = camera
-        self.guid = str(uuid.uuid4())
+        self.guid = getattr(args, "guid", None) or str(uuid.uuid4())
 
         # Set up ssl context for requests
         self.ssl_context = ssl.create_default_context()
