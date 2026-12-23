@@ -197,6 +197,12 @@ class RTSPCam(UnifiCamBase):
         )
         parser.add_argument("--protect-ring-password", default=None)
         parser.add_argument(
+            "--ring-via-camera",
+            action="store_true",
+            help="Ring by sending MCUEventMessage EventRingButtonPressed on the"
+            " camera connection, as a real doorbell does; needs no Protect user",
+        )
+        parser.add_argument(
             "--reolink-visitor-interval",
             default=1.0,
             type=float,
@@ -341,8 +347,13 @@ class RTSPCam(UnifiCamBase):
                 await self.trigger_motion_stop()
                 return web.Response(text="ok")
 
+            async def ring(request):
+                await self.trigger_ring()
+                return web.Response(text="ok")
+
             app.add_routes([web.get("/start_motion", start_motion)])
             app.add_routes([web.get("/stop_motion", stop_motion)])
+            app.add_routes([web.get("/ring", ring)])
 
             self.runner = web.AppRunner(app)
             await self.runner.setup()
