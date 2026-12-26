@@ -154,6 +154,15 @@ def parse_args():
         help="Camera platform code matching --sysid (e.g. sav837gw)",
     )
     parser.add_argument(
+        "--guid",
+        default=None,
+        help=(
+            "GUID Ubiquiti's fingerprint database lists for --sysid (see"
+            " static.ui.com/fingerprint/ui/public.json). Protect looks the device"
+            " icon up by it; a random one gets the generic UniFi logo."
+        ),
+    )
+    parser.add_argument(
         "--fw-build",
         default=None,
         help="firmwareBuild string (e.g. 148b9a3.260612.645)",

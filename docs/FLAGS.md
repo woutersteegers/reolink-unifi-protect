@@ -2,7 +2,7 @@
 
 Every option of the `rtsp` source, generated from the argument parser. **New** marks options that are not in the upstream project
 ([woutersteegers/reolink-unifi-protect](https://github.com/woutersteegers/reolink-unifi-protect)). Pass them after the `rtsp` subcommand:
-`unifi-cam-proxy --host … --mac … --cert … --token … rtsp -s <url> [options]`. Identity flags (`--sysid`, `--platform`,
+`unifi-cam-proxy --host … --mac … --cert … --token … rtsp -s <url> [options]`. Identity flags (`--sysid`, `--platform`, `--guid`,
 `--fw-version`, `--fw-build`, `--name`, `--ip`) are top-level and come before `rtsp`; see the README quickstart.
 
 ## Streams, codecs and transcoding
@@ -87,3 +87,11 @@ Every option of the `rtsp` source, generated from the argument parser. **New** m
 | `--reolink-reboot` | off | **New** | Reboot the Reolink camera when Protect's restart camera is used (needs --reolink-ai-host) |
 | `--reolink-scheme` | `https` | **New** | Scheme for the camera's web API on --reolink-ai-host (use `http` when the camera's HTTPS is turned off) |
 | `--reolink-snapshot` | off | **New** | Fetch snapshots from --reolink-ai-host with a token login instead of --snapshot-url; works with passwords that break user/password URLs |
+
+## `--guid`
+
+Protect picks a device's icon from Ubiquiti's public fingerprint database
+(`https://static.ui.com/fingerprint/ui/public.json`), looking it up by the GUID the camera sends as
+`x-guid` on its WebSocket handshake. Without `--guid` the proxy sends a random UUID, so the camera gets
+the generic UniFi logo. Pass the GUID the database lists for your `--sysid`, for example
+`faeb2edd-6165-453c-bceb-0470469f3919` for the UVC Doorbell Lite (`0xa061`).
