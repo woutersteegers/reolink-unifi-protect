@@ -36,9 +36,19 @@ the speaker flag was picked up on reconnect.
 
 ## A real ring
 
-Protect has no camera-to-NVR "ring" message, and a row written straight to its
-database skips its in-memory pipeline (no notification, no `lastRing`). A real
-ring comes from the Access doorbell route:
+`--ring-via-camera` rings Protect the way a real doorbell does and needs no
+Protect user: on a button press the proxy sends `MCUEventMessage` with
+`{"eventType": "EventRingButtonPressed"}` on its normal camera connection.
+Protect's native `ds` daemon handles it (cooldown, snapshot, event, end frame),
+the event shows in the feed tagged as a ring, and the alarm manager sends the
+`doorbell-ring` push. Verified on a gateway running `ds` 7.4.14. The call
+screen is a separate Access feature; use the route below if you need it. Details
+and the evidence are in [`PROTECT-RING-API.md`](PROTECT-RING-API.md).
+
+A row written straight to Protect's database skips its in-memory pipeline (no
+notification, no `lastRing`), and a bare `ring` frame on the `updates-ds` socket
+only updates `lastRing`. The other real ring comes from the Access doorbell
+route, which does need a user:
 
     POST /proxy/protect/api/events/access/action
     {"action": "door_bell", "camera_id": "...", "start_time": ms, "end_time": ms}

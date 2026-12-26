@@ -57,7 +57,7 @@ list of options is in [docs/FLAGS.md](docs/FLAGS.md).
 
 | Feature | Flags | Details |
 |---|---|---|
-| **Doorbells**: real rings, call screen and thumbnail from the button; the camera is advertised to Protect as a doorbell | `--doorbell`, `--reolink-push-button`, `--protect-ring-user/-password`, `--reolink-visitor-poll` | [docs/DOORBELL.md](docs/DOORBELL.md) |
+| **Doorbells**: real rings, call screen and thumbnail from the button; the camera is advertised to Protect as a doorbell | `--doorbell`, `--reolink-push-button`, `--ring-via-camera`, `--protect-ring-user/-password`, `--reolink-visitor-poll` | [docs/DOORBELL.md](docs/DOORBELL.md) |
 | **Two-way audio**: Protect's talk audio is converted to G.711 and played on the camera speaker over an ONVIF backchannel | `--speaker`, `--talkback-bridge` | [docs/DOORBELL.md](docs/DOORBELL.md) |
 | **Baichuan push events**: person / vehicle / animal and the doorbell button arrive over the camera's push channel (port 9000) instead of polling its web server, with endless reconnect and backoff | `--reolink-push-ai`, `--reolink-push-button` | [docs/DOORBELL.md](docs/DOORBELL.md) |
 | **UniFi Protect 7.3.x compatibility**: event frames match the strict schema of Protect's new `ds` daemon, so events are recorded again; how to debug `ds` rejections | (always on) | [docs/PROTECT-7.3.md](docs/PROTECT-7.3.md) |
@@ -230,7 +230,8 @@ The full, generated list is in [docs/FLAGS.md](docs/FLAGS.md); the main ones are
 | `--reolink-push-ai` | Drive person/vehicle/animal detections from the camera's own Baichuan push channel (port 9000) instead of polling `GetAiState`; no HTTPS calls to the camera |
 | `--reolink-push-button` | Doorbell button press from the same push connection (see [docs/DOORBELL.md](docs/DOORBELL.md)) |
 | `--doorbell` | Advertise the camera to Protect as a doorbell |
-| `--protect-ring-user/-password` | A local Protect user the proxy logs in as to raise a real ring on a button press |
+| `--ring-via-camera` | Ring Protect with the camera's own `EventRingButtonPressed` message on a button press; no Protect user needed |
+| `--protect-ring-user/-password` | A local Protect user the proxy logs in as to ring through the Access endpoint (call screen); not needed with `--ring-via-camera` |
 | `--speaker`, `--talkback-bridge` | Two-way audio: Protect's talk audio is converted to G.711 and played on the camera speaker over an ONVIF RTSP backchannel |
 | `--reolink-visitor-poll` | Fallback: poll `GetEvents` for the button instead of using push |
 | `--ai-sidecar`, `--ai-sidecar-profile`, `--ai-sidecar-always-on` | Run the bundled Baichuan box sidecar: events carry the camera's real moving detection boxes and per-object crops. On-demand by default (stream open only during detections). See [docs/PROTECT-7.3.md](docs/PROTECT-7.3.md) |

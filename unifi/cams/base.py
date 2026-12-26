@@ -532,13 +532,27 @@ class UnifiCamBase(metaclass=ABCMeta):
             )
 
     async def trigger_ring(self) -> None:
-        # Protect has no camera->NVR ring message; a real ring (push, call
-        # screen, thumbnail, chip) comes from the Access doorbell endpoint,
-        # which needs a normal login session (an Integration API key gets 401).
+        # --ring-via-camera sends the message a real doorbell sends and needs no
+        # Protect user. The fallback is the Access doorbell endpoint, which needs
+        # a normal login session (an Integration API key gets 401).
         self.logger.info("Doorbell button press detected")
+        if getattr(self.args, "ring_via_camera", False):
+            now = time.time()
+            if now - getattr(self, "_last_ring_ts", 0) < 10:
+                return
+            self._last_ring_ts = now
+            # ds has its own ring handler (cooldown, snapshot, event, end frame)
+            await self.send(
+                self.gen_event("MCUEventMessage", {"eventType": "EventRingButtonPressed"})
+            )
+            self.logger.info("Sent EventRingButtonPressed on the camera connection")
+            return
         user = getattr(self.args, "protect_ring_user", None)
-        if not user or not getattr(self.args, "protect_ring_password", None):
-            self.logger.info("No --protect-ring-user/password; not ringing Protect")
+        if not (user and getattr(self.args, "protect_ring_password", None)):
+            self.logger.info(
+                "No --ring-via-camera or --protect-ring-user/password;"
+                " not ringing Protect"
+            )
             return
         now = time.time()
         if now - getattr(self, "_last_ring_ts", 0) < 10:

@@ -117,6 +117,7 @@ def parse_args():
             "UVC G5 Dome",
             "UVC G5 Flex",
             "UVC G5 Pro",
+            "UVC Doorbell Lite",
             "AFi VC",
             "Vision Pro",
         ],

@@ -69,7 +69,8 @@ Every option of the `rtsp` source, generated from the argument parser. **New** m
 | `--reolink-push-button` | off | **New** | Detect the doorbell button from Baichuan push (port 9000, no HTTPS) instead of polling GetEvents |
 | `--reolink-visitor-poll` | off | **New** | Poll GetEvents on --reolink-ai-host for doorbell button presses |
 | `--reolink-visitor-interval` | `1.0` | **New** | Seconds between GetEvents visitor polls |
-| `--protect-ring-user` |  | **New** | Local Protect user used to log in and ring on a button press |
+| `--ring-via-camera` | off | **New** | Ring by sending `MCUEventMessage` `EventRingButtonPressed` on the camera connection, as a real doorbell does; needs no Protect user |
+| `--protect-ring-user` |  | **New** | Local Protect user used to log in and ring through the Access endpoint (call screen); not needed with `--ring-via-camera` |
 | `--protect-ring-password` |  | **New** |  |
 | `--speaker` | off | **New** | Advertise hasSpeaker and log Protect's talkback audio (experiment) |
 | `--talkback-bridge` | off | **New** | Play Protect's talkback audio on the camera speaker (needs --speaker) |
